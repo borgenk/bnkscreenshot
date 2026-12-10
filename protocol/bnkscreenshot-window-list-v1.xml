@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="bnkscreenshot_window_list_v1">
+  <copyright>
+    Copyright © 2026 Børge N. Kjelsrud
+
+    SPDX-License-Identifier: MIT
+  </copyright>
+
+  <description summary="the windows on screen, topmost first">
+    This protocol lets a client ask which windows are on screen, where they
+    are and how they stack, so the user can pick a window by clicking on it.
+
+    The core protocol keeps window positions and titles from other clients.
+    Whether a compositor advertises this global, and to which clients, is
+    compositor policy.
+  </description>
+
+  <interface name="bnkscreenshot_window_list_v1" version="1">
+    <description summary="list the windows on screen">
+      Each list request is answered by zero or more window events followed
+      by one done event. The answers to two requests never interleave.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the window list object"/>
+    </request>
+
+    <request name="list">
+      <description summary="ask for the windows on screen">
+        The compositor answers with one window event for each toplevel
+        window it draws on any output, topmost first, then a done event.
+        All events of one answer describe the same moment.
+
+        A window covered in part or in full by windows drawn above it is
+        still listed. A window the compositor does not draw is not: one
+        that is minimized, on a workspace that is not displayed, or beneath
+        a fullscreen window the compositor draws alone. Xwayland windows are
+        toplevel windows; popups, subsurfaces and layer surfaces are not.
+      </description>
+    </request>
+
+    <event name="window">
+      <description summary="a window on screen">
+        The rectangle is the window's bounds as the user sees its edges: its
+        window geometry, or the bounds of its surface tree when the client
+        set none, plus any decorations the compositor draws, without
+        shadows. It is in the global logical coordinate space, the space of
+        xdg_output's logical position, and may extend past an output's
+        edges. Width and height are positive.
+
+        app_id and title are the window's current values, or empty strings
+        when the window has none.
+      </description>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="app_id" type="string"/>
+      <arg name="title" type="string"/>
+    </event>
+
+    <event name="done">
+      <description summary="the end of an answer to a list request"/>
+    </event>
+  </interface>
+</protocol>

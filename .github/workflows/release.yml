@@ -88,8 +88,8 @@ jobs:
           listing="$RUNNER_TEMP/listing"
           tar tzf "dist/bnkscreenshot-v$version-x86_64-unknown-linux-gnu.tar.gz" > "$listing"
           cat "$listing"
-          if ! grep -qx -- ./bnkscreenshot "$listing"; then
-            echo "::error::the archive is missing ./bnkscreenshot"
+          if ! grep -qx -- bnkscreenshot "$listing"; then
+            echo "::error::the archive is missing bnkscreenshot"
             exit 1
           fi
 

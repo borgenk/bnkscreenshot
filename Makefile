@@ -1,5 +1,5 @@
-.PHONY: fmt fmt-check clippy test test-alloc test-install test-abi check fix test-ui \
-	frame-update build-release build-linux install clean
+.PHONY: fmt test test-install test-abi check fix test-ui frame-update build-release \
+	build-linux install clean
 
 APP_NAME := bnkscreenshot
 BUILD_PATH := target/release
@@ -14,21 +14,11 @@ GLIBC_FLOOR := 2.36
 fmt:
 	cargo fmt
 
-fmt-check:
+test:
 	cargo fmt --check
-
-# Twice: the test build has cfg(test) on, so code only tests touch counts as
-# used there. The shipping build is the one that finds code nothing calls.
-clippy:
 	cargo clippy --all --benches --tests --examples --all-features -- -D warnings
 	cargo clippy -- -D warnings
-
-test:
 	cargo test
-
-# The allocation tests, under the counting allocator. Every one of them is
-# named alloc_*.
-test-alloc:
 	cargo test --features perf-alloc alloc_
 
 # install.sh against a local archive, and the ABI floor check against
@@ -39,7 +29,7 @@ test-install:
 test-abi:
 	sh .github/scripts/test-abi.sh
 
-check: fmt-check clippy test test-alloc test-install test-abi
+check: test test-install test-abi
 
 fix:
 	cargo fmt

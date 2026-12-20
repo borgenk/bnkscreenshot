@@ -6,6 +6,8 @@ on:
   pull_request:
     branches: [main]
   workflow_call:
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -41,14 +43,5 @@ jobs:
       - name: Test the installer and the ABI floor
         run: make test-install test-abi
 
-      - name: Check formatting
-        run: make fmt-check
-
-      - name: Clippy
-        run: make clippy
-
-      - name: Test
+      - name: Gate
         run: make test
-
-      - name: Allocation tests
-        run: make test-alloc

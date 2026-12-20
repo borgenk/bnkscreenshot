@@ -1,6 +1,7 @@
 # BNK Screenshot
 
 [![CI](https://github.com/borgenk/bnkscreenshot/actions/workflows/ci.yml/badge.svg)](https://github.com/borgenk/bnkscreenshot/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/borgenk/bnkscreenshot)](https://github.com/borgenk/bnkscreenshot/releases/latest)
 
 A native Wayland screenshot and annotation tool.
 

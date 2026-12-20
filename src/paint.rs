@@ -33,7 +33,9 @@ impl Painter<'_> {
     }
 
     /// Repaint each rect from scratch: the frozen base (stride pixels per
-    /// row), then every item that touches it.
+    /// row), then every item that touches it. When the first item is the
+    /// screen dim and the clip lies within the output bounds, the base copy
+    /// and dim run in one pass.
     pub fn repaint(
         &mut self,
         canvas: &mut Canvas,
@@ -44,8 +46,16 @@ impl Painter<'_> {
     ) {
         for &rect in rects {
             let mut clipped = canvas.with_clip(rect);
-            clipped.copy_from(base, stride, rect);
-            self.paint(&mut clipped, items);
+            let all = self.layout.bounds;
+            if let Some((&Item::Dim { exclude, alpha }, rest)) = items.split_first()
+                && clipped.clip().intersect(&all) == clipped.clip()
+            {
+                copy_with_dim(&mut clipped, base, stride, all, exclude, alpha);
+                self.paint(&mut clipped, rest);
+            } else {
+                clipped.copy_from(base, stride, rect);
+                self.paint(&mut clipped, items);
+            }
         }
     }
 
@@ -816,6 +826,30 @@ impl Painter<'_> {
     }
 }
 
+/// Copy the base into c with alpha dimming everywhere outside exclude.
+fn copy_with_dim(
+    c: &mut Canvas,
+    base: &[u32],
+    stride: i32,
+    all: Rect,
+    exclude: Option<Rect>,
+    alpha: u8,
+) {
+    let Some(ex) = exclude.map(|e| e.intersect(&all)).filter(|e| !e.is_empty()) else {
+        c.copy_dimmed_from(base, stride, all, alpha);
+        return;
+    };
+    c.copy_from(base, stride, ex);
+    for band in [
+        Rect::new(all.x, all.y, all.w, ex.y - all.y),
+        Rect::new(all.x, ex.bottom(), all.w, all.bottom() - ex.bottom()),
+        Rect::new(all.x, ex.y, ex.x - all.x, ex.h),
+        Rect::new(ex.right(), ex.y, all.right() - ex.right(), ex.h),
+    ] {
+        c.copy_dimmed_from(base, stride, band, alpha);
+    }
+}
+
 /// The square of side size centered on (cx, cy).
 fn centered(cx: f32, cy: f32, size: f32) -> RectF {
     RectF {
@@ -840,4 +874,51 @@ fn frame(c: &mut Canvas, rect: Rect, w: i32, argb: u32) {
 
 fn size_dot(size: Size) -> f64 {
     theme::SIZE_DOTS.get(size.index()).copied().unwrap_or(4.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::paint::copy_with_dim;
+    use crate::platform::geom::Rect;
+    use crate::render::canvas::Canvas;
+
+    #[test]
+    fn copy_with_dim_matches_copy_then_dim_around_exclude() {
+        let (w, h) = (32, 24);
+        let all = Rect::new(0, 0, w, h);
+        let base: Vec<u32> = (0..(w * h) as u32)
+            .map(|i| 0xff00_0000 | (((i * 5) & 0xff) << 16) | (((i * 11) & 0xff) << 8) | (i & 0xff))
+            .collect();
+        for exclude in [None, Some(Rect::new(8, 6, 14, 10))] {
+            for clip in [all, Rect::new(4, 4, 20, 12)] {
+                let mut fused = vec![0xff112233u32; (w * h) as usize];
+                let mut separate = fused.clone();
+                {
+                    let mut c = Canvas::new(&mut fused, w, h, w).expect("canvas");
+                    copy_with_dim(&mut c.with_clip(clip), &base, w, all, exclude, 115);
+                }
+                {
+                    let mut c = Canvas::new(&mut separate, w, h, w).expect("canvas");
+                    let mut c = c.with_clip(clip);
+                    c.copy_from(&base, w, clip);
+                    match exclude {
+                        None => c.dim(all, 115),
+                        Some(ex) => {
+                            c.dim(Rect::new(all.x, all.y, all.w, ex.y - all.y), 115);
+                            c.dim(
+                                Rect::new(all.x, ex.bottom(), all.w, all.bottom() - ex.bottom()),
+                                115,
+                            );
+                            c.dim(Rect::new(all.x, ex.y, ex.x - all.x, ex.h), 115);
+                            c.dim(
+                                Rect::new(ex.right(), ex.y, all.right() - ex.right(), ex.h),
+                                115,
+                            );
+                        }
+                    }
+                }
+                assert_eq!(fused, separate, "exclude={exclude:?} clip={clip:?}");
+            }
+        }
+    }
 }

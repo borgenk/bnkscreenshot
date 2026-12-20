@@ -104,7 +104,11 @@ impl<'a> Canvas<'a> {
             return;
         }
         for y in r.y..r.bottom() {
-            let Ok(s0) = usize::try_from(y * src_stride + r.x) else {
+            let Some(s0) = y
+                .checked_mul(src_stride)
+                .and_then(|v| v.checked_add(r.x))
+                .and_then(|v| usize::try_from(v).ok())
+            else {
                 continue;
             };
             let Some(from) = s0
@@ -116,6 +120,80 @@ impl<'a> Canvas<'a> {
             if let Some(to) = self.span(y, r.x, r.right()) {
                 to.copy_from_slice(from);
             }
+        }
+    }
+
+    /// Copy rect from src, darkening each pixel toward black by alpha out of
+    /// 255 in one pass.
+    pub fn copy_dimmed_from(&mut self, src: &[u32], src_stride: i32, rect: Rect, alpha: u8) {
+        if alpha == 0 {
+            self.copy_from(src, src_stride, rect);
+            return;
+        }
+        let r = self.clip.intersect(&rect);
+        if r.is_empty() {
+            return;
+        }
+        let inv = 255 - u32::from(alpha);
+        for y in r.y..r.bottom() {
+            let Some(s0) = y
+                .checked_mul(src_stride)
+                .and_then(|v| v.checked_add(r.x))
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                continue;
+            };
+            let Some(from) = s0
+                .checked_add(r.w as usize)
+                .and_then(|end| src.get(s0..end))
+            else {
+                continue;
+            };
+            if let Some(to) = self.span(y, r.x, r.right()) {
+                if alpha == 255 {
+                    to.fill(0xff00_0000);
+                } else {
+                    for (dst, &px) in to.iter_mut().zip(from) {
+                        *dst = blend_pre(px, 0x0080_0080, 0x80, inv);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The clipped portion of row y within [x0, x1), as its starting x
+    /// coordinate and mutable pixel slice, or None when empty or outside the
+    /// clip.
+    pub fn row_mut(&mut self, y: i32, x0: i32, x1: i32) -> Option<(i32, &mut [u32])> {
+        if y < self.clip.y || y >= self.clip.bottom() {
+            return None;
+        }
+        let l = x0.max(self.clip.x);
+        let r = x1.min(self.clip.right());
+        if l >= r {
+            return None;
+        }
+        self.span(y, l, r).map(|row| (l, row))
+    }
+
+    /// Blend argb across [x0, x1) on row y at a uniform coverage out of 255.
+    pub fn fill_span(&mut self, y: i32, x0: i32, x1: i32, argb: u32, coverage: u8) {
+        let a = effective_alpha(argb, coverage);
+        if a == 0 {
+            return;
+        }
+        let Some((_, row)) = self.row_mut(y, x0, x1) else {
+            return;
+        };
+        if a == 255 {
+            row.fill(argb | 0xff00_0000);
+            return;
+        }
+        let inv = 255 - a;
+        let src_rb = (argb & 0x00ff_00ff) * a + 0x0080_0080;
+        let src_g = ((argb >> 8) & 0xff) * a + 0x80;
+        for d in row {
+            *d = blend_pre(*d, src_rb, src_g, inv);
         }
     }
 
@@ -140,11 +218,14 @@ impl<'a> Canvas<'a> {
             self.fill(rect, argb);
             return;
         }
+        let inv = 255 - a;
+        let src_rb = (argb & 0x00ff_00ff) * a + 0x0080_0080;
+        let src_g = ((argb >> 8) & 0xff) * a + 0x80;
         let r = self.clip.intersect(&rect);
         for y in r.y..r.bottom() {
             if let Some(row) = self.span(y, r.x, r.right()) {
                 for d in row {
-                    *d = blend(*d, argb, a);
+                    *d = blend_pre(*d, src_rb, src_g, inv);
                 }
             }
         }
@@ -154,38 +235,64 @@ impl<'a> Canvas<'a> {
     pub fn dim(&mut self, rect: Rect, alpha: u8) {
         self.blend_rect(rect, u32::from(alpha) << 24);
     }
+}
 
-    /// Blend argb at (x, y) with its alpha scaled by coverage out of 255.
-    pub fn blend_pixel(&mut self, x: i32, y: i32, argb: u32, coverage: u8) {
-        if !self.clip.contains(x, y) {
-            return;
-        }
-        let a = ((argb >> 24) * u32::from(coverage) + 127) / 255;
-        if a == 0 {
-            return;
-        }
-        let Some(i) = self.index(x, y) else {
-            return;
-        };
-        if let Some(d) = self.px.get_mut(i) {
-            *d = if a == 255 {
-                argb | 0xff00_0000
-            } else {
-                blend(*d, argb, a)
-            };
-        }
+/// Exact rounded division by 255 for x in 0..=65025, matching (x + 127) / 255.
+#[inline]
+fn div255(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Alpha of argb scaled by coverage out of 255.
+#[inline]
+fn effective_alpha(argb: u32, coverage: u8) -> u32 {
+    if coverage == 0 {
+        return 0;
+    }
+    let src_a = argb >> 24;
+    if src_a == 255 {
+        u32::from(coverage)
+    } else {
+        div255(src_a * u32::from(coverage))
+    }
+}
+
+/// Blend argb over the opaque dst with its alpha scaled by coverage out of
+/// 255.
+#[inline]
+pub fn blend_over(dst: u32, argb: u32, coverage: u8) -> u32 {
+    let a = effective_alpha(argb, coverage);
+    if a == 0 {
+        dst
+    } else if a == 255 {
+        argb | 0xff00_0000
+    } else {
+        blend(dst, argb, a)
     }
 }
 
 /// src's RGB over the opaque dst at alpha a (0 to 255).
+///
+/// Packing R and B in one word leaves 8 bits of headroom above each channel
+/// (max 255 * 255 + 128 + 254 = 65407 <= 0xffff), so the two lanes never carry
+/// into each other.
+#[inline]
 fn blend(dst: u32, src: u32, a: u32) -> u32 {
     let inv = 255 - a;
-    let ch = |shift: u32| {
-        let s = (src >> shift) & 0xff;
-        let d = (dst >> shift) & 0xff;
-        ((s * a + d * inv + 127) / 255) << shift
-    };
-    0xff00_0000 | ch(16) | ch(8) | ch(0)
+    let src_rb = (src & 0x00ff_00ff) * a + 0x0080_0080;
+    let src_g = ((src >> 8) & 0xff) * a + 0x80;
+    blend_pre(dst, src_rb, src_g, inv)
+}
+
+/// Blend with the source terms precomputed for a uniform color and alpha.
+#[inline]
+fn blend_pre(dst: u32, src_rb: u32, src_g: u32, inv: u32) -> u32 {
+    let rb = src_rb + (dst & 0x00ff_00ff) * inv;
+    let rb = ((rb + ((rb >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
+    let g = src_g + ((dst >> 8) & 0xff) * inv;
+    let g = (g + (g >> 8)) & 0x0000_ff00;
+    0xff00_0000 | rb | g
 }
 
 #[cfg(test)]
@@ -246,16 +353,9 @@ mod tests {
 
     #[test]
     fn half_coverage_lands_halfway() {
-        let mut px = buffer(1, 1, 0xff000000);
-        let mut c = Canvas::new(&mut px, 1, 1, 1).expect("canvas");
-        c.blend_pixel(0, 0, 0xffffffff, 128);
-        assert_eq!(c.pixel(0, 0), Some(0xff808080));
-        let mut px = buffer(1, 1, 0xff000000);
-        let mut c = Canvas::new(&mut px, 1, 1, 1).expect("canvas");
-        c.blend_pixel(0, 0, 0x80ffffff, 255);
-        assert_eq!(c.pixel(0, 0), Some(0xff808080));
-        c.blend_pixel(0, 0, 0xffff0000, 0);
-        assert_eq!(c.pixel(0, 0), Some(0xff808080), "zero coverage");
+        assert_eq!(blend_over(0xff000000, 0xffffffff, 128), 0xff808080);
+        assert_eq!(blend_over(0xff000000, 0x80ffffff, 255), 0xff808080);
+        assert_eq!(blend_over(0xff808080, 0xffff0000, 0), 0xff808080);
     }
 
     #[test]
@@ -268,6 +368,96 @@ mod tests {
     }
 
     #[test]
+    fn packed_blending_matches_exact_per_channel_division() {
+        for x in 0..=255u32 * 255 {
+            assert_eq!(div255(x), (x + 127) / 255, "div255({x})");
+        }
+        let samples = [0u32, 1, 2, 127, 128, 253, 254, 255];
+        for a in 0..=255u32 {
+            let inv = 255 - a;
+            for &sr in &samples {
+                for &sb in &samples {
+                    for &dr in &samples {
+                        for &db in &samples {
+                            let src = (sr << 16) | (sb << 8) | sb;
+                            let dst = 0xff00_0000 | (dr << 16) | (db << 8) | db;
+                            let want = 0xff00_0000
+                                | (((sr * a + dr * inv + 127) / 255) << 16)
+                                | (((sb * a + db * inv + 127) / 255) << 8)
+                                | ((sb * a + db * inv + 127) / 255);
+                            assert_eq!(
+                                blend(dst, src, a),
+                                want,
+                                "a={a} src={src:08x} dst={dst:08x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_dimmed_from_matches_copy_then_dim() {
+        let src: Vec<u32> = (0..120u32)
+            .map(|i| {
+                0xff00_0000
+                    | (((i * 7) & 0xff) << 16)
+                    | (((i * 13) & 0xff) << 8)
+                    | ((i * 29) & 0xff)
+            })
+            .collect();
+        for alpha in [0u8, 64, 115, 255] {
+            let mut two_pass = buffer(10, 8, 0xff112233);
+            let mut one_pass = two_pass.clone();
+            let clip = Rect::new(2, 1, 6, 5);
+            let target = Rect::new(1, 0, 8, 7);
+            {
+                let mut c = Canvas::new(&mut two_pass, 10, 8, 10).expect("canvas");
+                let mut c = c.with_clip(clip);
+                c.copy_from(&src, 12, target);
+                c.dim(target, alpha);
+            }
+            {
+                let mut c = Canvas::new(&mut one_pass, 10, 8, 10).expect("canvas");
+                let mut c = c.with_clip(clip);
+                c.copy_dimmed_from(&src, 12, target, alpha);
+            }
+            assert_eq!(one_pass, two_pass, "alpha {alpha}");
+        }
+        // Rows past a short source are skipped at every alpha, including 255.
+        let mut px = buffer(4, 4, 0xff112233);
+        let mut c = Canvas::new(&mut px, 4, 4, 4).expect("canvas");
+        c.copy_dimmed_from(&src[..8], 5, Rect::new(0, 0, 3, 4), 255);
+        assert_eq!(c.pixel(0, 0), Some(0xff000000));
+        assert_eq!(c.pixel(0, 2), Some(0xff112233), "row 2 is past the source");
+    }
+
+    #[test]
+    fn row_mut_and_fill_span_respect_clip_and_origin() {
+        let mut px = buffer(6, 4, 0xff102030);
+        let mut c = Canvas::with_origin(&mut px, 6, 4, 6, (10, 20)).expect("canvas");
+        let mut clipped = c.with_clip(Rect::new(12, 21, 3, 2));
+        assert!(clipped.row_mut(20, 10, 16).is_none(), "above clip");
+        assert!(clipped.row_mut(23, 10, 16).is_none(), "below clip");
+        assert!(clipped.row_mut(21, 15, 20).is_none(), "right of clip");
+        assert!(clipped.row_mut(21, 14, 12).is_none(), "inverted range");
+        let (start, row) = clipped.row_mut(21, 10, 20).expect("row");
+        assert_eq!((start, row.len()), (12, 3));
+        row.fill(0xffaabbcc);
+        clipped.fill_span(22, 10, 20, 0x80ffffff, 255);
+        assert_eq!(c.pixel(11, 21), Some(0xff102030));
+        assert_eq!(c.pixel(12, 21), Some(0xffaabbcc));
+        assert_eq!(c.pixel(14, 21), Some(0xffaabbcc));
+        assert_eq!(c.pixel(15, 21), Some(0xff102030));
+        assert_eq!(
+            c.pixel(12, 22),
+            Some(blend_over(0xff102030, 0x80ffffff, 255))
+        );
+        assert_eq!(c.pixel(11, 22), Some(0xff102030));
+    }
+
+    #[test]
     fn an_origin_shifts_every_coordinate() {
         let src: Vec<u32> = (0..100).collect();
         let mut px = buffer(3, 2, 0);
@@ -277,7 +467,7 @@ mod tests {
         assert_eq!(c.pixel(5, 4), Some(45));
         assert_eq!(c.pixel(7, 5), Some(57));
         assert_eq!(c.pixel(0, 0), None);
-        c.blend_pixel(6, 4, 0xffffffff, 255);
+        c.fill_span(4, 6, 7, 0xffffffff, 255);
         assert_eq!(px, [45, 0xffffffff, 47, 55, 56, 57]);
     }
 

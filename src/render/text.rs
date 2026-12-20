@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use crate::platform::freetype::{FaceKey, Fonts, Glyph, Metrics};
 use crate::platform::grapheme;
-use crate::render::canvas::Canvas;
+use crate::render::canvas::{Canvas, blend_over};
 
 /// Fonts and the glyphs rasterized from them.
 pub struct Text {
@@ -267,18 +267,24 @@ fn dilate(glyph: &Glyph, r: f32) -> Glyph {
 
 /// Blend a glyph's coverage in argb with its pen at (x, baseline).
 fn blit(canvas: &mut Canvas, glyph: &Glyph, x: i32, baseline: i32, argb: u32) {
+    if glyph.width == 0 || glyph.rows == 0 {
+        return;
+    }
     let left = x + glyph.left;
     let top = baseline - glyph.top;
-    let clip = canvas.clip();
     let w = glyph.width as i32;
-    for (row, line) in glyph.coverage.chunks_exact(glyph.width.max(1)).enumerate() {
+    for (row, line) in glyph.coverage.chunks_exact(glyph.width).enumerate() {
         let y = top + row as i32;
-        if y < clip.y || y >= clip.bottom() {
+        let Some((rx, dst)) = canvas.row_mut(y, left, left + w) else {
             continue;
-        }
-        for (col, &cov) in line.iter().enumerate().take(w as usize) {
+        };
+        let skip = (rx - left) as usize;
+        let Some(covs) = line.get(skip..skip + dst.len()) else {
+            continue;
+        };
+        for (px, &cov) in dst.iter_mut().zip(covs) {
             if cov != 0 {
-                canvas.blend_pixel(left + col as i32, y, argb, cov);
+                *px = blend_over(*px, argb, cov);
             }
         }
     }

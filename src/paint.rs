@@ -106,7 +106,7 @@ impl Painter<'_> {
             Item::Chip { chip, .. } => self.chip(c, &chip),
             Item::KeyBar { .. } => self.key_bar(c),
             Item::DeleteText { rect, hovered } => self.delete_text(c, rect, hovered),
-            Item::Frame { rect, strong } => {
+            Item::Frame { rect, strong, .. } => {
                 let color = if strong {
                     theme::ACCENT
                 } else {

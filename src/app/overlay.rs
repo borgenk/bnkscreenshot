@@ -27,13 +27,11 @@ use crate::platform::shm::ShmFile;
 use crate::platform::wire::{Arg, Message, Reader};
 use crate::render::canvas::Canvas;
 use crate::render::text::Text;
-use crate::scene::Scene;
+use crate::scene::{MAX_DAMAGE, Scene, region_add};
 use crate::session::Session;
 
 /// The frame buffers an overlay paints in turn.
 const BUFFERS: usize = 2;
-/// A stale list that would grow past this collapses into its bounding rect.
-const MAX_STALE: usize = 16;
 
 /// What an overlay event changed.
 pub enum Event {
@@ -78,8 +76,8 @@ impl Repaint {
         Self {
             shown: Scene::default(),
             next: Scene::default(),
-            damage: Vec::new(),
-            stale: std::array::from_fn(|_| Vec::with_capacity(MAX_STALE)),
+            damage: Vec::with_capacity(MAX_DAMAGE + 1),
+            stale: std::array::from_fn(|_| Vec::with_capacity(MAX_DAMAGE + 1)),
             has_shown: false,
         }
     }
@@ -107,13 +105,8 @@ impl Repaint {
             self.damage.push(layout.bounds);
         }
         for stale in &mut self.stale {
-            if stale.len() + self.damage.len() > MAX_STALE {
-                let all =
-                    (stale.iter().chain(&self.damage)).fold(Rect::default(), |acc, r| acc.union(r));
-                stale.clear();
-                stale.push(all);
-            } else {
-                stale.extend_from_slice(&self.damage);
+            for &d in &self.damage {
+                region_add(stale, d, MAX_DAMAGE);
             }
         }
         let Some(stale) = self.stale.get_mut(buffer) else {
@@ -380,5 +373,295 @@ impl Overlay {
         for f in self.frames {
             f.buffer.destroy(conn);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::overlay::{Present, Repaint};
+    use crate::dev::frame::{HEIGHT, WIDTH, base_pixel};
+    use crate::layout::Layout;
+    use crate::paint::Painter;
+    use crate::platform::geom::Rect;
+    use crate::render::canvas::Canvas;
+    use crate::render::text::Text;
+    use crate::render::text::tests::fixture_text;
+    use crate::scene::Scene;
+    use crate::session::{Action, Command, FieldEdit, Output, PickWindow, Session, WindowRef};
+    use crate::style::Tool;
+
+    /// Drive a double-buffered incremental Repaint through every major UI
+    /// transition and assert pixel-for-pixel equality with a fresh full-screen
+    /// paint on every committed frame.
+    #[test]
+    fn incremental_double_buffered_repaints_match_full_frames_pixel_for_pixel() {
+        let windows = vec![
+            PickWindow {
+                rect: Rect::new(40, 40, 320, 220),
+                window: WindowRef {
+                    app_id: "left".into(),
+                    title: None,
+                },
+            },
+            PickWindow {
+                rect: Rect::new(280, 180, 420, 260),
+                window: WindowRef {
+                    app_id: "right".into(),
+                    title: None,
+                },
+            },
+        ];
+        let mut session = Session::new(vec![Output {
+            logical: Rect::new(0, 0, WIDTH, HEIGHT),
+            width: WIDTH,
+            height: HEIGHT,
+            s: 1.0,
+            windows,
+        }]);
+        let mut layout = Layout::new(0, 1.0, WIDTH, HEIGHT, true);
+        let mut text: Text = fixture_text(&layout.faces.all());
+        let base: Vec<u32> = (0..HEIGHT)
+            .flat_map(|y| (0..WIDTH).map(move |x| base_pixel(x, y)))
+            .collect();
+        layout.update(&session, &text);
+
+        let mut bufs = [
+            vec![0xff123456u32; (WIDTH * HEIGHT) as usize],
+            vec![0xff654321u32; (WIDTH * HEIGHT) as usize],
+        ];
+        let mut current = 0usize;
+        let mut repaint = Repaint::new();
+        let mut scratch = String::new();
+        let mut full_scene = Scene::default();
+        let mut full_buf = vec![0u32; (WIDTH * HEIGHT) as usize];
+        let mut caret_on = true;
+
+        let check = |step: &str,
+                     session: &Session,
+                     layout: &Layout,
+                     text: &mut Text,
+                     bufs: &mut [Vec<u32>; 2],
+                     current: &mut usize,
+                     repaint: &mut Repaint,
+                     scratch: &mut String,
+                     full_scene: &mut Scene,
+                     full_buf: &mut Vec<u32>,
+                     caret_on: bool| {
+            let painted = {
+                let mut canvas =
+                    Canvas::new(&mut bufs[*current], WIDTH, HEIGHT, WIDTH).expect("canvas");
+                repaint.paint(
+                    *current,
+                    &mut canvas,
+                    Present {
+                        base: &base,
+                        base_stride: WIDTH,
+                        session,
+                        layout,
+                        text,
+                        caret_on,
+                        scratch,
+                    },
+                )
+            };
+            if !painted {
+                return;
+            }
+            repaint.shown();
+            full_scene.build(session, layout, caret_on);
+            full_buf.fill(0);
+            let mut full_canvas = Canvas::new(full_buf, WIDTH, HEIGHT, WIDTH).expect("canvas");
+            Painter {
+                session,
+                layout,
+                text,
+                scratch,
+            }
+            .repaint(
+                &mut full_canvas,
+                &base,
+                WIDTH,
+                &full_scene.items,
+                &[Rect::new(0, 0, WIDTH, HEIGHT)],
+            );
+            assert_eq!(
+                bufs[*current], *full_buf,
+                "incremental frame diverged at step {step}"
+            );
+            *current = 1 - *current;
+        };
+
+        macro_rules! step {
+            ($name:expr, $cmd:expr) => {{
+                session.apply($cmd);
+                layout.update(&session, &text);
+                check(
+                    $name,
+                    &session,
+                    &layout,
+                    &mut text,
+                    &mut bufs,
+                    &mut current,
+                    &mut repaint,
+                    &mut scratch,
+                    &mut full_scene,
+                    &mut full_buf,
+                    caret_on,
+                );
+            }};
+        }
+
+        let ptr = |session: &Session, layout: &Layout, text: &Text, x: f64, y: f64| {
+            layout.pointer_event(session, text, x, y, false)
+        };
+
+        // First frame in selecting phase.
+        check(
+            "initial",
+            &session,
+            &layout,
+            &mut text,
+            &mut bufs,
+            &mut current,
+            &mut repaint,
+            &mut scratch,
+            &mut full_scene,
+            &mut full_buf,
+            caret_on,
+        );
+
+        // Ctrl window hover switching between overlapping windows.
+        step!("ctrl-on", Command::Ctrl(true));
+        let ev = ptr(&session, &layout, &text, 120.0, 120.0);
+        step!("hover-win-1", Command::Motion(ev));
+        let ev = ptr(&session, &layout, &text, 500.0, 300.0);
+        step!("hover-win-2", Command::Motion(ev));
+        step!("ctrl-off", Command::Ctrl(false));
+
+        // Drag a selection across multiple steps, then release.
+        let ev = ptr(&session, &layout, &text, 100.0, 80.0);
+        step!("sel-press", Command::Press { ev, double: false });
+        for (x, y) in [
+            (300.0, 220.0),
+            (520.0, 340.0),
+            (700.0, 460.0),
+            (680.0, 450.0),
+        ] {
+            let ev = ptr(&session, &layout, &text, x, y);
+            step!("sel-drag", Command::Motion(ev));
+        }
+        let ev = ptr(&session, &layout, &text, 700.0, 460.0);
+        step!("sel-release", Command::Release(ev));
+
+        // Place a marker, type in popup, toggle caret blink, confirm.
+        let ev = ptr(&session, &layout, &text, 200.0, 180.0);
+        step!("marker-press", Command::Press { ev, double: false });
+        step!("marker-release", Command::Release(ev));
+        step!(
+            "popup-type",
+            Command::Key(Action::Field(FieldEdit::Insert("Check gap".into())))
+        );
+        caret_on = false;
+        check(
+            "caret-off",
+            &session,
+            &layout,
+            &mut text,
+            &mut bufs,
+            &mut current,
+            &mut repaint,
+            &mut scratch,
+            &mut full_scene,
+            &mut full_buf,
+            caret_on,
+        );
+        caret_on = true;
+        step!("popup-confirm", Command::Key(Action::Enter));
+
+        // Drag a provisional area across several steps, confirm, then hover its badge.
+        let ev = ptr(&session, &layout, &text, 420.0, 140.0);
+        step!("area-press", Command::Press { ev, double: false });
+        for (x, y) in [(500.0, 180.0), (620.0, 250.0), (580.0, 230.0)] {
+            let ev = ptr(&session, &layout, &text, x, y);
+            step!("area-drag", Command::Motion(ev));
+        }
+        let ev = ptr(&session, &layout, &text, 620.0, 250.0);
+        step!("area-release", Command::Release(ev));
+        step!("area-confirm", Command::Key(Action::Enter));
+        let ev = ptr(&session, &layout, &text, 420.0, 140.0);
+        step!("area-hover-on", Command::Motion(ev));
+        let ev = ptr(&session, &layout, &text, 300.0, 300.0);
+        step!("area-hover-off", Command::Motion(ev));
+
+        // Drag a diagonal arrow across multiple frames.
+        step!("tool-arrow", Command::Key(Action::Tool(Tool::Arrow)));
+        let ev = ptr(&session, &layout, &text, 150.0, 400.0);
+        step!("arrow-press", Command::Press { ev, double: false });
+        for (x, y) in [(260.0, 350.0), (380.0, 290.0), (440.0, 310.0)] {
+            let ev = ptr(&session, &layout, &text, x, y);
+            step!("arrow-drag", Command::Motion(ev));
+        }
+        let ev = ptr(&session, &layout, &text, 440.0, 310.0);
+        step!("arrow-release", Command::Release(ev));
+
+        // Add text, then hover over and off it (inserting Frame and DeleteText mid-list).
+        step!("tool-text", Command::Key(Action::Tool(Tool::Text)));
+        let ev = ptr(&session, &layout, &text, 160.0, 120.0);
+        step!("text-press", Command::Press { ev, double: false });
+        step!("text-release", Command::Release(ev));
+        step!(
+            "text-type",
+            Command::Key(Action::Field(FieldEdit::Insert("Label".into())))
+        );
+        step!("text-commit", Command::Key(Action::Enter));
+        let ev = ptr(&session, &layout, &text, 175.0, 130.0);
+        step!("text-hover-on", Command::Motion(ev));
+        let ev = ptr(&session, &layout, &text, 500.0, 400.0);
+        step!("text-hover-off", Command::Motion(ev));
+
+        // Resize the selection with its bottom-right grip while items are inside.
+        let ev = ptr(&session, &layout, &text, 700.0, 460.0);
+        step!("grip-hover", Command::Motion(ev));
+        step!("grip-press", Command::Press { ev, double: false });
+        for (x, y) in [(760.0, 490.0), (800.0, 510.0), (720.0, 470.0)] {
+            let ev = ptr(&session, &layout, &text, x, y);
+            step!("grip-drag", Command::Motion(ev));
+        }
+        let ev = ptr(&session, &layout, &text, 720.0, 470.0);
+        step!("grip-release", Command::Release(ev));
+
+        // Move the whole selection with Ctrl+drag.
+        step!("move-ctrl-on", Command::Ctrl(true));
+        let ev = ptr(&session, &layout, &text, 300.0, 300.0);
+        step!("move-press", Command::Press { ev, double: false });
+        for (x, y) in [(340.0, 310.0), (370.0, 325.0)] {
+            let ev = ptr(&session, &layout, &text, x, y);
+            step!("move-drag", Command::Motion(ev));
+        }
+        let ev = ptr(&session, &layout, &text, 370.0, 325.0);
+        step!("move-release", Command::Release(ev));
+        step!("move-ctrl-off", Command::Ctrl(false));
+
+        // Rubber-band marquee drag in Select tool, then drag the picked group.
+        step!("tool-select", Command::Key(Action::Tool(Tool::Select)));
+        let ev = ptr(&session, &layout, &text, 180.0, 120.0);
+        step!("marquee-press", Command::Press { ev, double: false });
+        for (x, y) in [(400.0, 260.0), (750.0, 460.0), (700.0, 440.0)] {
+            let ev = ptr(&session, &layout, &text, x, y);
+            step!("marquee-drag", Command::Motion(ev));
+        }
+        let ev = ptr(&session, &layout, &text, 750.0, 460.0);
+        step!("marquee-release", Command::Release(ev));
+        let ev = ptr(&session, &layout, &text, 270.0, 205.0);
+        step!("group-press", Command::Press { ev, double: false });
+        for (x, y) in [(290.0, 215.0), (260.0, 230.0)] {
+            let ev = ptr(&session, &layout, &text, x, y);
+            step!("group-drag", Command::Motion(ev));
+        }
+        let ev = ptr(&session, &layout, &text, 260.0, 230.0);
+        step!("group-release", Command::Release(ev));
+
+        // Undo removes the newest item.
+        step!("undo", Command::Key(Action::Undo));
     }
 }

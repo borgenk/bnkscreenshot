@@ -1,6 +1,7 @@
 //! The frame for one output as data: a list of items in paint order, built
-//! from the session and the layout. Damage is the difference between the
-//! previous frame's items and the new ones, compared index by index.
+//! from the session and the layout. Damage is the disjoint set of rectangles
+//! that differ between the previous frame's items and the new ones, matched by
+//! stable item identity.
 //!
 //! Items carry plain values, not owned strings: text is read from the session
 //! at paint time, and an item that shows text carries a hash of it, so a
@@ -79,6 +80,7 @@ pub enum Item {
     Frame {
         rect: Rect,
         strong: bool,
+        group: bool,
     },
     Marker {
         index: u16,
@@ -123,37 +125,81 @@ pub enum Item {
     },
 }
 
+/// Maximum number of disjoint rects kept in a damage or stale list.
+pub const MAX_DAMAGE: usize = 32;
+
+/// Stack scratch capacity when subtracting existing rects from an incoming one.
+const SUBTRACT_SCRATCH: usize = 32;
+
+/// Unique identity for scene items that appear at most once per key in a
+/// frame, so inserting or removing an earlier item does not shift later ones
+/// in Scene::diff.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemKey {
+    Dim,
+    SelectionOutline,
+    HoverOutline,
+    Area(u16),
+    ProvisionalArea,
+    Marquee,
+    Drawing(u16),
+    Selected,
+    TextFrame(bool),
+    Marker(u16),
+    Chip(u8),
+    DeleteText,
+    KeyBar,
+    Toolbar,
+    Popover,
+    Popup,
+}
+
 impl Item {
+    /// The item's stable identity within a scene, or None for items matched by
+    /// value (Item::Frame).
+    fn key(&self) -> Option<ItemKey> {
+        Some(match *self {
+            Item::Dim { .. } => ItemKey::Dim,
+            Item::SelectionOutline { .. } => ItemKey::SelectionOutline,
+            Item::HoverOutline { .. } => ItemKey::HoverOutline,
+            Item::Area { index, .. } => ItemKey::Area(index),
+            Item::ProvisionalArea { .. } => ItemKey::ProvisionalArea,
+            Item::Marquee { .. } => ItemKey::Marquee,
+            Item::Drawing { index, .. } => ItemKey::Drawing(index),
+            Item::Selected { .. } => ItemKey::Selected,
+            Item::Frame {
+                strong,
+                group: false,
+                ..
+            } => ItemKey::TextFrame(strong),
+            Item::Frame { group: true, .. } => return None,
+            Item::Marker { index, .. } => ItemKey::Marker(index),
+            Item::Chip { chip, .. } => ItemKey::Chip(match chip.kind {
+                ChipKind::Size(..) => 0,
+                ChipKind::Tooltip(..) => 1,
+                ChipKind::Comment(..) => 2,
+            }),
+            Item::DeleteText { .. } => ItemKey::DeleteText,
+            Item::KeyBar { .. } => ItemKey::KeyBar,
+            Item::Toolbar { .. } => ItemKey::Toolbar,
+            Item::Popover { .. } => ItemKey::Popover,
+            Item::Popup { .. } => ItemKey::Popup,
+        })
+    }
+
     /// The pixels this item may touch.
     pub fn bounds(&self, layout: &Layout) -> Rect {
-        let px = |v: f64| layout.px(v);
         match *self {
             Item::Dim { .. } => layout.bounds,
             Item::SelectionOutline { rect, grips } => {
-                let outline = px(1.0).max(1) + 1;
-                if grips {
-                    rect.inflate(outline.max(px(theme::GRIP_SIZE) / 2 + 2))
-                } else {
-                    rect.inflate(outline)
-                }
+                rect.inflate(selection_outline_pad(layout, grips))
             }
             Item::HoverOutline { rect } => rect,
-            Item::Area { rect, .. } => {
-                let badge = px(theme::MARKER_RADIUS_HOT) + 2;
-                rect.union(&Rect::new(
-                    rect.x - badge,
-                    rect.y - badge,
-                    2 * badge,
-                    2 * badge,
-                ))
-            }
+            Item::Area { rect, .. } => rect.union(&badge_bounds(rect.x, rect.y, layout)),
             Item::ProvisionalArea { rect } => rect.inflate(1),
             Item::Marquee { rect } => rect,
             Item::Drawing { bounds, .. } | Item::Selected { bounds, .. } => bounds,
-            Item::Marker { center, .. } => {
-                let r = px(theme::MARKER_RADIUS_HOT) + 2;
-                Rect::new(center.x - r, center.y - r, 2 * r + 1, 2 * r + 1)
-            }
+            Item::Marker { center, .. } => badge_bounds(center.x, center.y, layout),
             Item::Chip { chip, .. } => chip.rect,
             Item::KeyBar { rect } => rect,
             Item::DeleteText { rect, .. } => rect.inflate(1),
@@ -277,11 +323,19 @@ impl Scene {
         let [current, hovered] = layout.text_frames;
         for (rect, strong) in [(current, true), (hovered, false)] {
             if let Some(rect) = rect {
-                items.push(Item::Frame { rect, strong });
+                items.push(Item::Frame {
+                    rect,
+                    strong,
+                    group: false,
+                });
             }
         }
         for &rect in &layout.group_frames {
-            items.push(Item::Frame { rect, strong: true });
+            items.push(Item::Frame {
+                rect,
+                strong: true,
+                group: true,
+            });
         }
         if shown {
             for (i, a) in session.annotations().iter().enumerate() {
@@ -358,38 +412,330 @@ impl Scene {
         }
     }
 
-    /// Push the rectangles that differ between prev and this scene.
+    /// Push the disjoint rectangles that differ between prev and this scene.
     pub fn diff(&self, prev: &Scene, layout: &Layout, damage: &mut Vec<Rect>) {
-        let n = self.items.len().max(prev.items.len());
-        for i in 0..n {
-            match (prev.items.get(i), self.items.get(i)) {
-                (Some(a), Some(b)) if a == b => {}
-                (
-                    Some(Item::Dim {
-                        exclude: ea,
-                        alpha: aa,
-                    }),
-                    Some(Item::Dim {
-                        exclude: eb,
-                        alpha: ab,
-                    }),
-                ) if aa == ab => {
-                    let a = ea.unwrap_or_default();
-                    let b = eb.unwrap_or_default();
-                    push(damage, a.union(&b), layout);
-                }
-                (a, b) => {
-                    let a = a.map(|a| a.bounds(layout));
-                    let b = b.map(|b| b.bounds(layout));
-                    if let Some(a) = a {
-                        push(damage, a, layout);
-                    }
-                    if let Some(b) = b.filter(|b| Some(*b) != a) {
-                        push(damage, b, layout);
+        for (i, a) in prev.items.iter().enumerate() {
+            match a.key() {
+                Some(key) => match find_by_key(&self.items, key, i) {
+                    Some(b) if a == b => {}
+                    Some(b) => diff_pair(a, b, layout, damage),
+                    None => emit_item(a, layout, damage),
+                },
+                None => {
+                    if count_item(&prev.items, a) != count_item(&self.items, a) {
+                        emit_item(a, layout, damage);
                     }
                 }
             }
         }
+        for (i, b) in self.items.iter().enumerate() {
+            match b.key() {
+                Some(key) => {
+                    if find_by_key(&prev.items, key, i).is_none() {
+                        emit_item(b, layout, damage);
+                    }
+                }
+                None => {
+                    if count_item(&prev.items, b) != count_item(&self.items, b) {
+                        emit_item(b, layout, damage);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Find the item with key in items, probing hint first so unshifted scenes
+/// match in one step.
+fn find_by_key(items: &[Item], key: ItemKey, hint: usize) -> Option<&Item> {
+    if let Some(item) = items.get(hint)
+        && item.key() == Some(key)
+    {
+        return Some(item);
+    }
+    items.iter().find(|item| item.key() == Some(key))
+}
+
+/// How many times target appears in items.
+fn count_item(items: &[Item], target: &Item) -> usize {
+    items.iter().filter(|&item| item == target).count()
+}
+
+fn selection_outline_pad(layout: &Layout, grips: bool) -> i32 {
+    let outline = layout.px(1.0).max(1) + 1;
+    if grips {
+        let size = layout.px(theme::GRIP_SIZE).max(3);
+        outline.max(size - size / 2 + 2)
+    } else {
+        outline
+    }
+}
+
+fn badge_bounds(x: i32, y: i32, layout: &Layout) -> Rect {
+    let r = layout.px(theme::MARKER_RADIUS_HOT) + 2;
+    Rect::new(x - r, y - r, 2 * r + 1, 2 * r + 1)
+}
+
+/// Emit the pixels an added or removed item touches. Hollow borders emit only
+/// their four edge strips; filled items emit their full bounds.
+fn emit_item(item: &Item, layout: &Layout, damage: &mut Vec<Rect>) {
+    match *item {
+        Item::SelectionOutline { rect, grips } => {
+            let pad = selection_outline_pad(layout, grips);
+            push_border(damage, rect.inflate(pad), rect.inflate(-pad), layout);
+        }
+        Item::HoverOutline { rect } => {
+            let w = layout.px(theme::HOVER_OUTLINE_WIDTH).max(1);
+            push_border(damage, rect, rect.inflate(-w), layout);
+        }
+        Item::Frame { rect, .. } => {
+            let inset = layout.px(theme::FRAME_RADIUS) + layout.px(1.0).max(1) + 2;
+            push_border(damage, rect, rect.inflate(-inset), layout);
+        }
+        _ => push(damage, item.bounds(layout), layout),
+    }
+}
+
+/// Emit the minimal pixels that changed between two versions of the same item.
+fn diff_pair(a: &Item, b: &Item, layout: &Layout, damage: &mut Vec<Rect>) {
+    match (*a, *b) {
+        (
+            Item::Dim {
+                exclude: ea,
+                alpha: aa,
+            },
+            Item::Dim {
+                exclude: eb,
+                alpha: ab,
+            },
+        ) if aa == ab => {
+            let ra = ea.map_or(Rect::default(), |r| r.intersect(&layout.bounds));
+            let rb = eb.map_or(Rect::default(), |r| r.intersect(&layout.bounds));
+            push_symmetric_diff(damage, ra, rb, layout);
+        }
+        (Item::Dim { .. }, Item::Dim { .. }) => {
+            push(damage, layout.bounds, layout);
+        }
+        (Item::Area { rect: ra, .. }, Item::Area { rect: rb, .. }) if ra == rb => {
+            push(damage, badge_bounds(ra.x, ra.y, layout), layout);
+        }
+        (Item::Area { rect: ra, .. }, Item::Area { rect: rb, .. }) => {
+            let w = layout.px(theme::AREA_STROKE).max(1);
+            push_symmetric_diff(damage, ra, rb, layout);
+            push_border(damage, ra, ra.inflate(-w), layout);
+            push_border(damage, rb, rb.inflate(-w), layout);
+            push(damage, badge_bounds(ra.x, ra.y, layout), layout);
+            push(damage, badge_bounds(rb.x, rb.y, layout), layout);
+        }
+        (Item::ProvisionalArea { rect: ra }, Item::ProvisionalArea { rect: rb }) => {
+            let w = layout.px(theme::AREA_STROKE).max(1) + 1;
+            push_symmetric_diff(damage, ra, rb, layout);
+            push_border(damage, ra.inflate(1), ra.inflate(-w), layout);
+            push_border(damage, rb.inflate(1), rb.inflate(-w), layout);
+        }
+        (Item::Marquee { rect: ra }, Item::Marquee { rect: rb }) => {
+            let w = layout.px(1.0).max(1);
+            push_symmetric_diff(damage, ra, rb, layout);
+            push_border(damage, ra, ra.inflate(-w), layout);
+            push_border(damage, rb, rb.inflate(-w), layout);
+        }
+        _ => {
+            emit_item(a, layout, damage);
+            emit_item(b, layout, damage);
+        }
+    }
+}
+
+fn push_symmetric_diff(damage: &mut Vec<Rect>, a: Rect, b: Rect, layout: &Layout) {
+    for r in a.subtract(&b) {
+        push(damage, r, layout);
+    }
+    for r in b.subtract(&a) {
+        push(damage, r, layout);
+    }
+}
+
+fn push_border(damage: &mut Vec<Rect>, outer: Rect, inner: Rect, layout: &Layout) {
+    for r in outer.subtract(&inner) {
+        push(damage, r, layout);
+    }
+}
+
+/// Add rect into a list of pairwise-disjoint non-empty rects, coalescing
+/// edge-adjacent neighbors and keeping the length at most cap without
+/// allocating beyond cap + 1 entries.
+pub fn region_add(region: &mut Vec<Rect>, rect: Rect, cap: usize) {
+    if rect.is_empty() || cap == 0 {
+        return;
+    }
+    if region.iter().any(|e| e.contains_rect(&rect)) {
+        return;
+    }
+    region.retain(|e| !rect.contains_rect(e));
+
+    let mut pending = [Rect::default(); SUBTRACT_SCRATCH];
+    pending[0] = rect;
+    let mut pending_len = 1usize;
+    let mut next = [Rect::default(); SUBTRACT_SCRATCH];
+    let mut overflow = false;
+
+    for &existing in region.iter() {
+        let mut next_len = 0usize;
+        for &p in pending.get(..pending_len).unwrap_or(&[]) {
+            if !p.intersects(&existing) {
+                if let Some(slot) = next.get_mut(next_len) {
+                    *slot = p;
+                    next_len += 1;
+                } else {
+                    overflow = true;
+                    break;
+                }
+            } else {
+                for piece in p.subtract(&existing) {
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    if let Some(slot) = next.get_mut(next_len) {
+                        *slot = piece;
+                        next_len += 1;
+                    } else {
+                        overflow = true;
+                        break;
+                    }
+                }
+            }
+            if overflow {
+                break;
+            }
+        }
+        if overflow {
+            break;
+        }
+        if let (Some(dst), Some(src)) = (pending.get_mut(..next_len), next.get(..next_len)) {
+            dst.copy_from_slice(src);
+        }
+        pending_len = next_len;
+        if pending_len == 0 {
+            return;
+        }
+    }
+
+    if overflow {
+        absorb(region, rect);
+        while region.len() > cap {
+            merge_closest_pair(region);
+        }
+        return;
+    }
+
+    let mut merged = false;
+    for &piece in pending.get(..pending_len).unwrap_or(&[]) {
+        if merged {
+            if region.iter().any(|e| e.contains_rect(&piece)) {
+                continue;
+            }
+            absorb(region, piece);
+        } else {
+            push_coalesced(region, piece);
+        }
+        while region.len() > cap {
+            merge_closest_pair(region);
+            merged = true;
+        }
+    }
+}
+
+/// Insert a rect that does not intersect any entry in region, merging with
+/// any neighbor that shares an exact full edge.
+fn push_coalesced(region: &mut Vec<Rect>, mut r: Rect) {
+    loop {
+        let Some(i) = region.iter().position(|e| shares_edge(*e, r)) else {
+            region.push(r);
+            return;
+        };
+        if let Some(e) = region.get(i).copied() {
+            r = r.union(&e);
+            region.swap_remove(i);
+        }
+    }
+}
+
+/// Whether two disjoint rects share an entire horizontal or vertical edge, so
+/// their union adds no area.
+fn shares_edge(a: Rect, b: Rect) -> bool {
+    (a.y == b.y && a.h == b.h && (a.right() == b.x || b.right() == a.x))
+        || (a.x == b.x && a.w == b.w && (a.bottom() == b.y || b.bottom() == a.y))
+}
+
+/// Union merged with every intersecting rect in region until disjoint, then
+/// insert it.
+fn absorb(region: &mut Vec<Rect>, mut merged: Rect) {
+    loop {
+        let mut changed = false;
+        let mut k = 0;
+        while k < region.len() {
+            if region.get(k).is_some_and(|e| e.intersects(&merged)) {
+                if let Some(e) = region.get(k).copied() {
+                    merged = merged.union(&e);
+                }
+                region.swap_remove(k);
+                changed = true;
+            } else {
+                k += 1;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    push_coalesced(region, merged);
+}
+
+/// Merge the pair of rects whose bounding box adds the least extra area, then
+/// absorb any rect overlapping that union so region stays disjoint and shorter.
+fn merge_closest_pair(region: &mut Vec<Rect>) {
+    let n = region.len();
+    if n < 2 {
+        return;
+    }
+    let mut best = (0usize, 1usize);
+    let mut best_waste = u64::MAX;
+    for i in 0..n {
+        let Some(&a) = region.get(i) else {
+            continue;
+        };
+        let area_a = rect_area(a);
+        for j in (i + 1)..n {
+            let Some(&b) = region.get(j) else {
+                continue;
+            };
+            let waste = rect_area(a.union(&b)).saturating_sub(area_a + rect_area(b));
+            if waste < best_waste {
+                best_waste = waste;
+                best = (i, j);
+                if waste == 0 {
+                    break;
+                }
+            }
+        }
+        if best_waste == 0 {
+            break;
+        }
+    }
+    let (i, j) = best;
+    let (Some(&a), Some(&b)) = (region.get(i), region.get(j)) else {
+        return;
+    };
+    region.swap_remove(j);
+    region.swap_remove(i);
+    absorb(region, a.union(&b));
+}
+
+fn rect_area(r: Rect) -> u64 {
+    if r.is_empty() {
+        0
+    } else {
+        (r.w as u64) * (r.h as u64)
     }
 }
 
@@ -434,7 +780,7 @@ pub fn export_items(session: &Session, layout: &Layout, items: &mut Vec<Item>) {
 fn push(damage: &mut Vec<Rect>, r: Rect, layout: &Layout) {
     let r = r.intersect(&layout.bounds);
     if !r.is_empty() {
-        damage.push(r);
+        region_add(damage, r, MAX_DAMAGE);
     }
 }
 
@@ -589,33 +935,253 @@ mod tests {
         }
     }
 
+    fn assert_disjoint(rects: &[Rect]) {
+        for i in 0..rects.len() {
+            assert!(!rects[i].is_empty(), "empty rect at {i}");
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !rects[i].intersects(&rects[j]),
+                    "rects overlap: {:?} and {:?}",
+                    rects[i],
+                    rects[j]
+                );
+            }
+        }
+    }
+
     #[test]
-    fn a_dim_exclude_change_damages_the_union_of_both_rects() {
+    fn a_dim_exclude_change_damages_only_the_symmetric_difference() {
         let (_, layout, _) = setup();
+        let ra = Rect::new(10, 10, 50, 50);
+        let rb = Rect::new(20, 30, 100, 40);
         let a = Scene {
             items: vec![Item::Dim {
-                exclude: Some(Rect::new(10, 10, 50, 50)),
+                exclude: Some(ra),
                 alpha: 64,
             }],
         };
         let b = Scene {
             items: vec![Item::Dim {
-                exclude: Some(Rect::new(20, 30, 100, 40)),
+                exclude: Some(rb),
                 alpha: 64,
             }],
         };
         let mut damage = Vec::new();
         b.diff(&a, &layout, &mut damage);
-        assert_eq!(damage, [Rect::new(10, 10, 110, 60)]);
+        assert_disjoint(&damage);
+        for y in 0..80 {
+            for x in 0..130 {
+                let want = ra.contains(x, y) != rb.contains(x, y);
+                let got = damage.iter().any(|r| r.contains(x, y));
+                assert_eq!(got, want, "at ({x},{y}): {damage:?}");
+            }
+        }
         let c = Scene {
             items: vec![Item::Dim {
-                exclude: Some(Rect::new(20, 30, 100, 40)),
+                exclude: Some(rb),
                 alpha: 115,
             }],
         };
         damage.clear();
         c.diff(&b, &layout, &mut damage);
         assert_eq!(damage, [layout.bounds], "an alpha change repaints all");
+    }
+
+    #[test]
+    fn hollow_borders_and_area_hover_leave_interiors_undamaged() {
+        let (_, layout, _) = setup();
+        // Resizing SelectionOutline skips the interior of the selection.
+        let a = Scene {
+            items: vec![Item::SelectionOutline {
+                rect: Rect::new(100, 100, 500, 300),
+                grips: true,
+            }],
+        };
+        let b = Scene {
+            items: vec![Item::SelectionOutline {
+                rect: Rect::new(100, 100, 510, 305),
+                grips: true,
+            }],
+        };
+        let mut damage = Vec::new();
+        b.diff(&a, &layout, &mut damage);
+        assert_disjoint(&damage);
+        assert!(
+            damage.iter().all(|r| !r.contains(350, 250)),
+            "selection interior should stay undamaged: {damage:?}"
+        );
+
+        // Hovering an Area damages only its corner badge, not its body.
+        let area_a = Scene {
+            items: vec![Item::Area {
+                index: 0,
+                rect: Rect::new(150, 150, 400, 250),
+                hovered: false,
+            }],
+        };
+        let area_b = Scene {
+            items: vec![Item::Area {
+                index: 0,
+                rect: Rect::new(150, 150, 400, 250),
+                hovered: true,
+            }],
+        };
+        damage.clear();
+        area_b.diff(&area_a, &layout, &mut damage);
+        assert_eq!(damage, [badge_bounds(150, 150, &layout)]);
+
+        // Growing a Marquee leaves the overlap interior undamaged.
+        let ma = Scene {
+            items: vec![Item::Marquee {
+                rect: Rect::new(100, 100, 400, 250),
+            }],
+        };
+        let mb = Scene {
+            items: vec![Item::Marquee {
+                rect: Rect::new(100, 100, 420, 260),
+            }],
+        };
+        damage.clear();
+        mb.diff(&ma, &layout, &mut damage);
+        assert_disjoint(&damage);
+        assert!(
+            damage.iter().all(|r| !r.contains(250, 200)),
+            "marquee overlap interior should stay undamaged: {damage:?}"
+        );
+    }
+
+    #[test]
+    fn inserting_a_frame_mid_list_does_not_damage_later_items() {
+        let (_, layout, _) = setup();
+        let marker = Item::Marker {
+            index: 0,
+            center: Point::new(700, 400),
+            hot: false,
+        };
+        let frame_item = Item::Frame {
+            rect: Rect::new(120, 120, 120, 40),
+            strong: false,
+            group: false,
+        };
+        let a = Scene {
+            items: vec![marker],
+        };
+        let b = Scene {
+            items: vec![frame_item, marker],
+        };
+        let mut damage = Vec::new();
+        b.diff(&a, &layout, &mut damage);
+        assert_disjoint(&damage);
+        let marker_bounds = marker.bounds(&layout);
+        assert!(
+            damage.iter().all(|r| !r.intersects(&marker_bounds)),
+            "unchanged marker should not be damaged: {damage:?}"
+        );
+
+        // Removing one copy of a duplicate group frame still damages its border.
+        let dup = Item::Frame {
+            rect: Rect::new(120, 120, 100, 60),
+            strong: true,
+            group: true,
+        };
+        let two = Scene {
+            items: vec![dup, dup],
+        };
+        let one = Scene { items: vec![dup] };
+        damage.clear();
+        one.diff(&two, &layout, &mut damage);
+        assert!(
+            !damage.is_empty(),
+            "duplicate frame count change must damage"
+        );
+
+        // Moving a frame from selected text to group across a hovered text frame
+        // damages the frame so z-order updates cleanly.
+        let text_cur = Item::Frame {
+            rect: Rect::new(100, 100, 80, 30),
+            strong: true,
+            group: false,
+        };
+        let text_hov = Item::Frame {
+            rect: Rect::new(110, 105, 80, 30),
+            strong: false,
+            group: false,
+        };
+        let grouped = Item::Frame {
+            rect: Rect::new(100, 100, 80, 30),
+            strong: true,
+            group: true,
+        };
+        let before = Scene {
+            items: vec![text_cur, text_hov],
+        };
+        let after = Scene {
+            items: vec![text_hov, grouped],
+        };
+        damage.clear();
+        after.diff(&before, &layout, &mut damage);
+        assert!(!damage.is_empty(), "frame slot change must damage");
+    }
+
+    #[test]
+    fn region_add_stays_disjoint_coalesces_and_respects_cap() {
+        // Adjacent strips sharing an edge coalesce into one rect.
+        let mut region = Vec::with_capacity(MAX_DAMAGE + 1);
+        region_add(&mut region, Rect::new(10, 10, 20, 50), MAX_DAMAGE);
+        region_add(&mut region, Rect::new(30, 10, 15, 50), MAX_DAMAGE);
+        assert_eq!(region, [Rect::new(10, 10, 35, 50)]);
+
+        // A mid-pending cap merge cannot leave later pending pieces overlapping.
+        let mut region = vec![
+            Rect::new(10, 10, 10, 10),
+            Rect::new(30, 10, 10, 10),
+            Rect::new(20, 15, 10, 5),
+        ];
+        region_add(&mut region, Rect::new(15, 0, 20, 15), 3);
+        assert!(region.len() <= 3);
+        assert_disjoint(&region);
+
+        // Deterministic stress across many random overlapping rectangles.
+        let mut state = 0x9e37_79b9_u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for cap in [3usize, 8, MAX_DAMAGE] {
+            for _ in 0..40 {
+                let mut region = Vec::with_capacity(cap + 1);
+                let mut added = Vec::with_capacity(60);
+                for _ in 0..60 {
+                    let x = (next() % 100) as i32;
+                    let y = (next() % 100) as i32;
+                    let w = (next() % 35 + 1) as i32;
+                    let h = (next() % 35 + 1) as i32;
+                    let r = Rect::new(x, y, w, h);
+                    added.push(r);
+                    region_add(&mut region, r, cap);
+                    assert!(region.len() <= cap, "cap {cap}: len {}", region.len());
+                    assert_disjoint(&region);
+                }
+                assert_eq!(region.capacity(), cap + 1, "no reallocation past cap + 1");
+                for r in &added {
+                    // Sample corners and center of every added rect.
+                    for (px, py) in [
+                        (r.x, r.y),
+                        (r.right() - 1, r.y),
+                        (r.x, r.bottom() - 1),
+                        (r.right() - 1, r.bottom() - 1),
+                        (r.x + r.w / 2, r.y + r.h / 2),
+                    ] {
+                        assert!(
+                            region.iter().any(|e| e.contains(px, py)),
+                            "missed pixel ({px},{py}) from {r:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

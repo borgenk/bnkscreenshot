@@ -75,6 +75,44 @@ impl Rect {
         !self.intersect(other).is_empty()
     }
 
+    /// Whether every pixel of other lies inside self.
+    pub fn contains_rect(&self, other: &Rect) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && other.x >= self.x
+            && other.y >= self.y
+            && other.right() <= self.right()
+            && other.bottom() <= self.bottom()
+    }
+
+    /// The portion of self outside sub, as up to four disjoint rectangles
+    /// (empty slots are zero-sized).
+    pub fn subtract(&self, sub: &Rect) -> [Rect; 4] {
+        if self.is_empty() {
+            return [Rect::default(); 4];
+        }
+        let inter = self.intersect(sub);
+        if inter.is_empty() {
+            return [*self, Rect::default(), Rect::default(), Rect::default()];
+        }
+        [
+            Rect::new(self.x, self.y, self.w, inter.y.saturating_sub(self.y)),
+            Rect::new(
+                self.x,
+                inter.bottom(),
+                self.w,
+                self.bottom().saturating_sub(inter.bottom()),
+            ),
+            Rect::new(self.x, inter.y, inter.x.saturating_sub(self.x), inter.h),
+            Rect::new(
+                inter.right(),
+                inter.y,
+                self.right().saturating_sub(inter.right()),
+                inter.h,
+            ),
+        ]
+    }
+
     /// The smallest rectangle covering both. An empty side contributes
     /// nothing, so the union of an empty rectangle and r is r.
     pub fn union(&self, other: &Rect) -> Rect {
@@ -190,5 +228,51 @@ mod tests {
         assert_eq!(logical_to_device(1.0, 1.25), 1);
         assert_eq!(logical_to_device(-3.0, 1.5), -4); // -4.5 rounds up to -4
         assert_eq!(logical_to_device(f64::NAN, 1.0), 0);
+    }
+
+    #[test]
+    fn subtract_covers_the_difference_with_disjoint_rects() {
+        let base = Rect::new(10, 10, 40, 30);
+        for sub in [
+            Rect::new(0, 0, 5, 5),     // disjoint
+            Rect::new(10, 10, 40, 30), // identical
+            Rect::new(20, 15, 15, 10), // strict hole
+            Rect::new(5, 5, 25, 20),   // corner overlap
+            Rect::new(20, 5, 10, 50),  // vertical slice through middle
+            Rect::new(5, 20, 60, 10),  // horizontal slice through middle
+        ] {
+            let pieces: Vec<Rect> = base
+                .subtract(&sub)
+                .into_iter()
+                .filter(|r| !r.is_empty())
+                .collect();
+            for i in 0..pieces.len() {
+                for j in (i + 1)..pieces.len() {
+                    assert!(
+                        !pieces[i].intersects(&pieces[j]),
+                        "overlap for sub={sub:?}: {:?} and {:?}",
+                        pieces[i],
+                        pieces[j]
+                    );
+                }
+            }
+            for y in 0..60 {
+                for x in 0..60 {
+                    let want = base.contains(x, y) && !sub.contains(x, y);
+                    let got = pieces.iter().any(|p| p.contains(x, y));
+                    assert_eq!(got, want, "sub={sub:?} at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contains_rect_checks_inclusion_and_rejects_empty() {
+        let outer = Rect::new(10, 10, 20, 20);
+        assert!(outer.contains_rect(&Rect::new(10, 10, 20, 20)));
+        assert!(outer.contains_rect(&Rect::new(15, 15, 5, 5)));
+        assert!(!outer.contains_rect(&Rect::new(15, 15, 20, 5)));
+        assert!(!outer.contains_rect(&Rect::default()));
+        assert!(!Rect::new(i32::MAX, 0, 0, 10).contains_rect(&Rect::new(i32::MAX, 0, 5, 5)));
     }
 }

@@ -61,8 +61,7 @@ pub fn save_png(dir: &Path, stamp: &str, png: &[u8]) -> Result<PathBuf> {
     fs::create_dir_all(dir)
         .map_err(|e| Error::msg(format!("cannot create {}: {e}", dir.display())))?;
     let tmp = dir.join(format!(".{stamp}.png.tmp"));
-    let written =
-        fs::File::create(&tmp).and_then(|mut f| f.write_all(png).and_then(|()| f.sync_all()));
+    let written = fs::File::create(&tmp).and_then(|mut f| f.write_all(png));
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
         return Err(Error::msg(format!("cannot write {}: {e}", tmp.display())));

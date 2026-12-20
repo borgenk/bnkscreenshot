@@ -213,7 +213,9 @@ impl State {
                 o.wl_output,
             ));
         }
-        // Font matching runs while the compositor captures.
+        // Send capture, overlay, and window-list requests before font matching
+        // so the compositor processes them while fontconfig runs.
+        flush(&mut self.conn, &mut self.probe)?;
         let fonts = FontFiles::resolve("sans-serif")
             .map_err(|_| Error::msg("no usable font (fontconfig sans-serif)"))?;
 

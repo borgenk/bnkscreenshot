@@ -19,6 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::rc::Rc;
 
 use crate::platform::error::{Error, Result};
 use crate::platform::fontconfig::{self, FontFile, Weight};
@@ -278,11 +279,40 @@ pub struct FaceKey {
     pub weight: Weight,
 }
 
-/// One face of a font file at one pixel size, with the FreeType library that
-/// owns it.
+/// Owned FreeType library handle shared by every face in one Fonts set.
+struct Library {
+    raw: NonNull<c_void>,
+}
+
+impl Library {
+    fn new() -> Result<Rc<Self>> {
+        let mut raw: FtLibrary = ptr::null_mut();
+        // SAFETY: raw is a live local FreeType writes the handle through;
+        // a nonzero return is a failure.
+        let err = unsafe { FT_Init_FreeType(&mut raw) };
+        let raw = NonNull::new(raw)
+            .filter(|_| err == 0)
+            .ok_or_else(|| Error::msg("FT_Init_FreeType failed"))?;
+        Ok(Rc::new(Self { raw }))
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: raw came from FT_Init_FreeType and is released once, after
+        // every Face holding an Rc<Library> has dropped its FT_Face.
+        unsafe {
+            FT_Done_FreeType(self.raw.as_ptr());
+        }
+    }
+}
+
+/// One face of a font file at one pixel size, holding a shared reference to
+/// the FreeType library that owns it.
 pub struct Face {
-    library: NonNull<c_void>,
     face: NonNull<FtFaceRec>,
+    // Kept alive until after Face::drop calls FT_Done_Face.
+    _library: Rc<Library>,
     /// Pen advances by character. The advance is fixed for a face at a fixed
     /// size, and layout measures far more often than it draws, so a repeat
     /// measure is a map hit.
@@ -290,10 +320,17 @@ pub struct Face {
 }
 
 impl Face {
-    /// Open face file.index of file.path at pixel_size. FreeType maps the file
-    /// itself, so its pages are shared with every other process using the
-    /// font.
+    /// Open face file.index of file.path at pixel_size under a fresh library.
+    #[cfg(test)]
     pub fn open(file: &FontFile, pixel_size: u32) -> Result<Self> {
+        let library = Library::new()?;
+        Self::open_in(&library, file, pixel_size)
+    }
+
+    /// Open face file.index of file.path at pixel_size inside library.
+    /// FreeType maps the file itself, so its pages are shared with every other
+    /// process using the font.
+    fn open_in(library: &Rc<Library>, file: &FontFile, pixel_size: u32) -> Result<Self> {
         let path = &file.path;
         if pixel_size == 0 {
             return Err(Error::msg(format!("{} at 0 px", path.display())));
@@ -301,38 +338,29 @@ impl Face {
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| Error::msg(format!("font path {} holds a NUL", path.display())))?;
 
-        let mut library: FtLibrary = ptr::null_mut();
-        // SAFETY: library is a live local FreeType writes the handle through;
-        // a nonzero return is a failure.
-        let err = unsafe { FT_Init_FreeType(&mut library) };
-        let library = NonNull::new(library)
-            .filter(|_| err == 0)
-            .ok_or_else(|| Error::msg("FT_Init_FreeType failed"))?;
-
         let mut face: *mut FtFaceRec = ptr::null_mut();
-        // SAFETY: library is live; c_path is NUL-terminated and outlives the
-        // call; face is a live local FreeType writes the handle through.
+        // SAFETY: library.raw is live; c_path is NUL-terminated and outlives
+        // the call; face is a live local FreeType writes the handle through.
         let err = unsafe {
             FT_New_Face(
-                library.as_ptr(),
+                library.raw.as_ptr(),
                 c_path.as_ptr(),
                 c_long::from(file.index),
                 &mut face,
             )
         };
         let Some(face) = NonNull::new(face).filter(|_| err == 0) else {
-            // SAFETY: library came from FT_Init_FreeType and is released once.
-            unsafe { FT_Done_FreeType(library.as_ptr()) };
             return Err(Error::msg(format!(
                 "FreeType cannot open face {} of {}",
                 file.index,
                 path.display()
             )));
         };
-        // Owned from here, so an error below releases both handles.
+        // Owned from here, so an error below releases the face while keeping
+        // the shared library alive until after FT_Done_Face.
         let face = Self {
-            library,
             face,
+            _library: Rc::clone(library),
             advances: RefCell::new(HashMap::new()),
         };
         // SAFETY: the face is live; a width of 0 follows the height.
@@ -448,11 +476,11 @@ impl Face {
 
 impl Drop for Face {
     fn drop(&mut self) {
-        // SAFETY: each handle came from its FreeType constructor and is
-        // released once, the face before the library that made it.
+        // SAFETY: self.face came from FT_New_Face on self._library and is
+        // released once; Rust runs Drop::drop before dropping struct fields,
+        // so self._library stays alive through FT_Done_Face.
         unsafe {
             FT_Done_Face(self.face.as_ptr());
-            FT_Done_FreeType(self.library.as_ptr());
         }
     }
 }
@@ -479,15 +507,23 @@ pub struct Fonts {
 }
 
 impl Fonts {
-    /// Open files at each key; a duplicate key opens once. At least one key
-    /// is needed, and every size must be nonzero.
+    /// Open files at each key under one shared FreeType library; a duplicate
+    /// key opens once. At least one key is needed, and every size must be
+    /// nonzero.
     pub fn open(files: &FontFiles, keys: &[FaceKey]) -> Result<Self> {
+        if keys.is_empty() {
+            return Err(Error::msg("fonts need at least one face"));
+        }
+        let library = Library::new()?;
         let mut opened: Vec<(FaceKey, Face)> = Vec::with_capacity(keys.len());
         for &key in keys {
             if opened.iter().any(|(other, _)| *other == key) {
                 continue;
             }
-            opened.push((key, Face::open(files.at(key.weight), key.size)?));
+            opened.push((
+                key,
+                Face::open_in(&library, files.at(key.weight), key.size)?,
+            ));
         }
         let mut opened = opened.into_iter();
         let first = opened
@@ -852,6 +888,15 @@ mod tests {
         ];
         let fonts = Fonts::open(&files, &keys).expect("fonts open");
         assert_eq!(fonts.rest.len(), 1, "the duplicate key opened once");
+        assert!(
+            Rc::ptr_eq(&fonts.first.1._library, &fonts.rest[0].1._library),
+            "every face shares one FreeType library"
+        );
+        assert_eq!(
+            Rc::strong_count(&fonts.first.1._library),
+            2,
+            "only the opened faces hold references"
+        );
         let small = fonts.face(key(16, Weight::Regular)).metrics();
         let large = fonts.face(key(32, Weight::Medium)).metrics();
         assert!(
@@ -870,6 +915,7 @@ mod tests {
         let files = FontFiles::single(fixture());
         assert!(Fonts::open(&files, &[]).is_err());
         assert!(Fonts::open(&files, &[key(0, Weight::Regular)]).is_err());
+        assert!(Fonts::open(&files, &[key(16, Weight::Regular), key(0, Weight::Bold)]).is_err());
     }
 
     #[test]

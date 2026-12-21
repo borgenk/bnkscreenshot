@@ -387,7 +387,9 @@ mod tests {
     use crate::render::text::Text;
     use crate::render::text::tests::fixture_text;
     use crate::scene::Scene;
-    use crate::session::{Action, Command, FieldEdit, Output, PickWindow, Session, WindowRef};
+    use crate::session::{
+        Action, Clicks, Command, FieldEdit, Output, PickWindow, Session, WindowRef,
+    };
     use crate::style::Tool;
 
     /// Drive a double-buffered incremental Repaint through every major UI
@@ -540,7 +542,13 @@ mod tests {
 
         // Drag a selection across multiple steps, then release.
         let ev = ptr(&session, &layout, &text, 100.0, 80.0);
-        step!("sel-press", Command::Press { ev, double: false });
+        step!(
+            "sel-press",
+            Command::Press {
+                ev,
+                clicks: Clicks::Single
+            }
+        );
         for (x, y) in [
             (300.0, 220.0),
             (520.0, 340.0),
@@ -555,7 +563,13 @@ mod tests {
 
         // Place a marker, type in popup, toggle caret blink, confirm.
         let ev = ptr(&session, &layout, &text, 200.0, 180.0);
-        step!("marker-press", Command::Press { ev, double: false });
+        step!(
+            "marker-press",
+            Command::Press {
+                ev,
+                clicks: Clicks::Single
+            }
+        );
         step!("marker-release", Command::Release(ev));
         step!(
             "popup-type",
@@ -580,7 +594,13 @@ mod tests {
 
         // Drag a provisional area across several steps, confirm, then hover its badge.
         let ev = ptr(&session, &layout, &text, 420.0, 140.0);
-        step!("area-press", Command::Press { ev, double: false });
+        step!(
+            "area-press",
+            Command::Press {
+                ev,
+                clicks: Clicks::Single
+            }
+        );
         for (x, y) in [(500.0, 180.0), (620.0, 250.0), (580.0, 230.0)] {
             let ev = ptr(&session, &layout, &text, x, y);
             step!("area-drag", Command::Motion(ev));
@@ -596,7 +616,13 @@ mod tests {
         // Drag a diagonal arrow across multiple frames.
         step!("tool-arrow", Command::Key(Action::Tool(Tool::Arrow)));
         let ev = ptr(&session, &layout, &text, 150.0, 400.0);
-        step!("arrow-press", Command::Press { ev, double: false });
+        step!(
+            "arrow-press",
+            Command::Press {
+                ev,
+                clicks: Clicks::Single
+            }
+        );
         for (x, y) in [(260.0, 350.0), (380.0, 290.0), (440.0, 310.0)] {
             let ev = ptr(&session, &layout, &text, x, y);
             step!("arrow-drag", Command::Motion(ev));
@@ -607,7 +633,13 @@ mod tests {
         // Add text, then hover over and off it (inserting Frame and DeleteText mid-list).
         step!("tool-text", Command::Key(Action::Tool(Tool::Text)));
         let ev = ptr(&session, &layout, &text, 160.0, 120.0);
-        step!("text-press", Command::Press { ev, double: false });
+        step!(
+            "text-press",
+            Command::Press {
+                ev,
+                clicks: Clicks::Single
+            }
+        );
         step!("text-release", Command::Release(ev));
         step!(
             "text-type",
@@ -622,7 +654,13 @@ mod tests {
         // Resize the selection with its bottom-right grip while items are inside.
         let ev = ptr(&session, &layout, &text, 700.0, 460.0);
         step!("grip-hover", Command::Motion(ev));
-        step!("grip-press", Command::Press { ev, double: false });
+        step!(
+            "grip-press",
+            Command::Press {
+                ev,
+                clicks: Clicks::Single
+            }
+        );
         for (x, y) in [(760.0, 490.0), (800.0, 510.0), (720.0, 470.0)] {
             let ev = ptr(&session, &layout, &text, x, y);
             step!("grip-drag", Command::Motion(ev));
@@ -633,7 +671,13 @@ mod tests {
         // Move the whole selection with Ctrl+drag.
         step!("move-ctrl-on", Command::Ctrl(true));
         let ev = ptr(&session, &layout, &text, 300.0, 300.0);
-        step!("move-press", Command::Press { ev, double: false });
+        step!(
+            "move-press",
+            Command::Press {
+                ev,
+                clicks: Clicks::Single
+            }
+        );
         for (x, y) in [(340.0, 310.0), (370.0, 325.0)] {
             let ev = ptr(&session, &layout, &text, x, y);
             step!("move-drag", Command::Motion(ev));
@@ -645,7 +689,13 @@ mod tests {
         // Rubber-band marquee drag in Select tool, then drag the picked group.
         step!("tool-select", Command::Key(Action::Tool(Tool::Select)));
         let ev = ptr(&session, &layout, &text, 180.0, 120.0);
-        step!("marquee-press", Command::Press { ev, double: false });
+        step!(
+            "marquee-press",
+            Command::Press {
+                ev,
+                clicks: Clicks::Single
+            }
+        );
         for (x, y) in [(400.0, 260.0), (750.0, 460.0), (700.0, 440.0)] {
             let ev = ptr(&session, &layout, &text, x, y);
             step!("marquee-drag", Command::Motion(ev));
@@ -653,7 +703,13 @@ mod tests {
         let ev = ptr(&session, &layout, &text, 750.0, 460.0);
         step!("marquee-release", Command::Release(ev));
         let ev = ptr(&session, &layout, &text, 270.0, 205.0);
-        step!("group-press", Command::Press { ev, double: false });
+        step!(
+            "group-press",
+            Command::Press {
+                ev,
+                clicks: Clicks::Single
+            }
+        );
         for (x, y) in [(290.0, 215.0), (260.0, 230.0)] {
             let ev = ptr(&session, &layout, &text, x, y);
             step!("group-drag", Command::Motion(ev));

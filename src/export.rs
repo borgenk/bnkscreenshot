@@ -56,7 +56,7 @@ mod tests {
     use crate::export::*;
     use crate::platform::geom::Rect;
     use crate::render::text::tests::fixture_text;
-    use crate::session::{Action, Command, Output};
+    use crate::session::{Action, Clicks, Command, Output};
     use crate::style::Tool;
     use crate::theme;
 
@@ -115,7 +115,10 @@ mod tests {
                     .pointer_event(&self.session, &self.text, x, y, false);
                 self.apply(Command::Motion(ev));
                 self.apply(if i == 0 {
-                    Command::Press { ev, double: false }
+                    Command::Press {
+                        ev,
+                        clicks: Clicks::Single,
+                    }
                 } else {
                     Command::Release(ev)
                 });

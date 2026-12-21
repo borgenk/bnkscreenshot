@@ -63,7 +63,7 @@ mod tests {
     use crate::dev::alloc::count;
     use crate::dev::frame::Fixture;
     use crate::render::canvas::Canvas;
-    use crate::session::{Action, Command};
+    use crate::session::{Action, Clicks, Command};
     use crate::style::Tool;
 
     /// Present every motion along path the way the overlay does, into two
@@ -187,7 +187,10 @@ mod tests {
         f.apply(Command::Key(Action::Tool(Tool::Select)));
         let press = |f: &mut Fixture, (x, y): (f64, f64)| {
             let ev = f.layout.pointer_event(&f.session, &f.text, x, y, false);
-            f.apply(Command::Press { ev, double: false });
+            f.apply(Command::Press {
+                ev,
+                clicks: Clicks::Single,
+            });
         };
         let release = |f: &mut Fixture, (x, y): (f64, f64)| {
             let ev = f.layout.pointer_event(&f.session, &f.text, x, y, false);

@@ -430,6 +430,42 @@ pub enum KeyMode {
     Field,
 }
 
+/// Where a press falls in a run of presses close in time and place. A text
+/// field places the caret, selects the word or selects all the text; the
+/// run stays at Triple past three presses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clicks {
+    Single,
+    Double,
+    Triple,
+}
+
+impl Clicks {
+    /// What the next press in the run is.
+    pub fn next(self) -> Self {
+        match self {
+            Clicks::Single => Clicks::Double,
+            Clicks::Double | Clicks::Triple => Clicks::Triple,
+        }
+    }
+
+    /// Whether this press repeats the one before: a double or a triple
+    /// click opens a comment or edits a text.
+    fn repeated(self) -> bool {
+        self != Clicks::Single
+    }
+
+    /// What a click selects in a field: the caret at offset, extended from
+    /// the anchor when extend is set, the word there, or all the text.
+    fn apply(self, field: &mut TextField, offset: usize, extend: bool) {
+        match self {
+            Clicks::Single => field.place(offset, extend),
+            Clicks::Double => field.select_word_at(offset),
+            Clicks::Triple => field.select_all(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Motion(PointerEvent),
@@ -437,7 +473,7 @@ pub enum Command {
     Leave,
     Press {
         ev: PointerEvent,
-        double: bool,
+        clicks: Clicks,
     },
     Release(PointerEvent),
     Key(Action),
@@ -606,7 +642,8 @@ enum Gesture {
     PopupButton(PopupButton),
     /// Dragging a selection in the popup field or the text being edited,
     /// from the press position. The selection follows only once the pointer
-    /// leaves that spot, so a double-click's word survives its release.
+    /// leaves that spot, so the word or text a double or triple click
+    /// selected survives its release.
     FieldSelect {
         x: f64,
         y: f64,
@@ -850,7 +887,7 @@ impl Session {
                 self.hover = Hit::Nothing;
                 Outcome::Continue
             }
-            Command::Press { ev, double } => self.press(ev, double),
+            Command::Press { ev, clicks } => self.press(ev, clicks),
             Command::Release(ev) => self.release(ev),
             Command::Key(action) => self.key(action),
             Command::Ctrl(held) => {
@@ -1078,7 +1115,7 @@ impl Session {
         self.click_slop(self.selection.as_ref().map_or(0, |s| s.output))
     }
 
-    fn press(&mut self, ev: PointerEvent, double: bool) -> Outcome {
+    fn press(&mut self, ev: PointerEvent, clicks: Clicks) -> Outcome {
         self.pointer = Some(Pointer {
             output: ev.output,
             x: ev.x,
@@ -1090,9 +1127,9 @@ impl Session {
         }
         match self.phase {
             Phase::Selecting => self.press_selecting(&ev),
-            Phase::Annotating => self.press_annotating(&ev, double),
-            Phase::Popup(_) => self.press_popup(&ev, double),
-            Phase::Text(_) => self.press_text(&ev, double),
+            Phase::Annotating => self.press_annotating(&ev, clicks),
+            Phase::Popup(_) => self.press_popup(&ev, clicks),
+            Phase::Text(_) => self.press_text(&ev, clicks),
         }
         Outcome::Continue
     }
@@ -1134,7 +1171,7 @@ impl Session {
         }
     }
 
-    fn press_annotating(&mut self, ev: &PointerEvent, double: bool) {
+    fn press_annotating(&mut self, ev: &PointerEvent, clicks: Clicks) {
         if self.press_chrome(ev) {
             return;
         }
@@ -1168,7 +1205,7 @@ impl Session {
             Hit::Annotation(_) | Hit::Drawing(_) | Hit::TextEdge(_)
                 if self.tool == Tool::Select =>
             {
-                self.press_item(ev, double);
+                self.press_item(ev, clicks);
             }
             Hit::Annotation(i) => {
                 let Some(grab) = self.in_selection(ev) else {
@@ -1184,9 +1221,9 @@ impl Session {
             }
             Hit::Drawing(i) => {
                 let is_text = self.drawings.get(i).is_some_and(Drawing::is_text);
-                if is_text && double {
+                if is_text && clicks.repeated() {
                     self.gesture = Some(Gesture::FieldSelect { x: ev.x, y: ev.y });
-                    self.edit_text(i, ev.text_offset, double);
+                    self.edit_text(i, ev.text_offset, clicks);
                     return;
                 }
                 let Some(grab) = self.in_selection(ev) else {
@@ -1255,13 +1292,13 @@ impl Session {
     /// or takes it out. Otherwise a group it is not in becomes it alone, and
     /// a drag moves the group. A double-click opens a comment or edits a
     /// text, as in the other tools.
-    fn press_item(&mut self, ev: &PointerEvent, double: bool) {
+    fn press_item(&mut self, ev: &PointerEvent, clicks: Clicks) {
         let item = match ev.hit {
             Hit::Annotation(i) => Placed::Annotation(i),
             Hit::Drawing(i) | Hit::TextEdge(i) => Placed::Drawing(i),
             _ => return,
         };
-        if double {
+        if clicks.repeated() {
             match item {
                 Placed::Annotation(i) => {
                     self.gesture = Some(Gesture::Consumed);
@@ -1273,7 +1310,7 @@ impl Session {
                         && self.drawings.get(i).is_some_and(Drawing::is_text) =>
                 {
                     self.gesture = Some(Gesture::FieldSelect { x: ev.x, y: ev.y });
-                    self.edit_text(i, ev.text_offset, true);
+                    self.edit_text(i, ev.text_offset, clicks);
                     return;
                 }
                 Placed::Drawing(_) => {}
@@ -1304,13 +1341,13 @@ impl Session {
         });
     }
 
-    fn press_popup(&mut self, ev: &PointerEvent, double: bool) {
+    fn press_popup(&mut self, ev: &PointerEvent, clicks: Clicks) {
         match ev.hit {
             Hit::PopupButton(b) => self.gesture = Some(Gesture::PopupButton(b)),
             Hit::PopupField => {
                 if let Some(offset) = ev.text_offset {
                     self.gesture = Some(Gesture::FieldSelect { x: ev.x, y: ev.y });
-                    self.click_field(offset, double, ev.shift);
+                    self.click_field(offset, clicks, ev.shift);
                 }
             }
             // The popup is modal: everything else is ignored.
@@ -1318,7 +1355,7 @@ impl Session {
         }
     }
 
-    fn press_text(&mut self, ev: &PointerEvent, double: bool) {
+    fn press_text(&mut self, ev: &PointerEvent, clicks: Clicks) {
         if self.press_chrome(ev) {
             return;
         }
@@ -1332,7 +1369,7 @@ impl Session {
         if ev.hit == Hit::TextBox {
             if let Some(offset) = ev.text_offset {
                 self.gesture = Some(Gesture::FieldSelect { x: ev.x, y: ev.y });
-                self.click_field(offset, double, ev.shift);
+                self.click_field(offset, clicks, ev.shift);
             }
             return;
         }
@@ -1341,14 +1378,8 @@ impl Session {
         self.commit_text();
     }
 
-    fn click_field(&mut self, offset: usize, double: bool, shift: bool) {
-        self.with_field(|f| {
-            if double {
-                f.select_word_at(offset);
-            } else {
-                f.place(offset, shift);
-            }
-        });
+    fn click_field(&mut self, offset: usize, clicks: Clicks, shift: bool) {
+        self.with_field(|f| clicks.apply(f, offset, shift));
     }
 
     fn release(&mut self, ev: PointerEvent) -> Outcome {
@@ -1429,7 +1460,7 @@ impl Session {
                     }
                     (Grabbed::Annotation { index, .. }, true) => self.rewindow(index),
                     (Grabbed::Text { index, offset, .. }, false) => {
-                        self.edit_text(index, offset, false);
+                        self.edit_text(index, offset, Clicks::Single);
                     }
                     (Grabbed::Text { .. }, true) => {}
                 }
@@ -1586,18 +1617,14 @@ impl Session {
         });
     }
 
-    fn edit_text(&mut self, index: usize, offset: Option<usize>, double: bool) {
+    fn edit_text(&mut self, index: usize, offset: Option<usize>, clicks: Clicks) {
         let Some(d) = self.drawings.get(index).filter(|d| d.is_text()) else {
             return;
         };
         let text = d.text().to_owned();
         let mut field = TextField::with_text(&text);
         if let Some(offset) = offset {
-            if double {
-                field.select_word_at(offset);
-            } else {
-                field.place(offset, false);
-            }
+            clicks.apply(&mut field, offset, false);
         }
         self.selected = None;
         self.popover = None;
@@ -2365,7 +2392,7 @@ mod tests {
     fn press(s: &mut Session, x: f64, y: f64, hit: Hit) -> Outcome {
         s.apply(Command::Press {
             ev: ev(x, y, hit),
-            double: false,
+            clicks: Clicks::Single,
         })
     }
 
@@ -3136,7 +3163,7 @@ mod tests {
         p.text_offset = Some(2);
         s.apply(Command::Press {
             ev: p,
-            double: false,
+            clicks: Clicks::Single,
         });
         s.apply(Command::Release(p));
         let Phase::Text(edit) = s.phase() else {
@@ -3490,13 +3517,62 @@ mod tests {
         assert_eq!(s.phase(), &Phase::Annotating, "a single click selects");
         s.apply(Command::Press {
             ev: p,
-            double: true,
+            clicks: Clicks::Double,
         });
         s.apply(Command::Release(p));
         let Some(field) = s.field() else {
             panic!("editing");
         };
         assert_eq!(field.selection(), Some((4, 7)), "the word is selected");
+    }
+
+    #[test]
+    fn a_triple_click_selects_the_whole_text_and_more_presses_keep_it() {
+        let mut s = annotating();
+        key(&mut s, Action::Tool(Tool::Text));
+        click(&mut s, 200.0, 150.0, Hit::Selection);
+        typed(&mut s, "one two three");
+        let mut p = ev(210.0, 160.0, Hit::TextBox);
+        p.text_offset = Some(5);
+        let mut selected = Vec::new();
+        for clicks in [
+            Clicks::Single,
+            Clicks::Double,
+            Clicks::Triple,
+            Clicks::Triple,
+        ] {
+            s.apply(Command::Press { ev: p, clicks });
+            s.apply(Command::Release(p));
+            selected.push(s.field().and_then(|f| f.selection()));
+        }
+        assert_eq!(
+            selected,
+            [None, Some((4, 7)), Some((0, 13)), Some((0, 13))],
+            "the caret, the word, then all of the text"
+        );
+        typed(&mut s, "x");
+        assert_eq!(s.drawings()[0].text(), "x", "typing replaces all of it");
+    }
+
+    #[test]
+    fn a_triple_click_on_a_committed_text_edits_it_with_all_selected() {
+        let mut s = annotating();
+        key(&mut s, Action::Tool(Tool::Text));
+        click(&mut s, 200.0, 150.0, Hit::Selection);
+        typed(&mut s, "one two");
+        key(&mut s, Action::Enter);
+        key(&mut s, Action::Tool(Tool::Arrow));
+        let mut p = ev(210.0, 160.0, Hit::Drawing(0));
+        p.text_offset = Some(5);
+        s.apply(Command::Press {
+            ev: p,
+            clicks: Clicks::Triple,
+        });
+        s.apply(Command::Release(p));
+        let Some(field) = s.field() else {
+            panic!("editing");
+        };
+        assert_eq!(field.selection(), Some((0, 7)), "all of it is selected");
     }
 
     #[test]
@@ -3552,7 +3628,7 @@ mod tests {
     fn shift_click(s: &mut Session, x: f64, y: f64, hit: Hit) {
         s.apply(Command::Press {
             ev: shift_ev(x, y, hit),
-            double: false,
+            clicks: Clicks::Single,
         });
         s.apply(Command::Release(shift_ev(x, y, hit)));
     }
@@ -3618,7 +3694,7 @@ mod tests {
         assert_eq!(members(&s), [Placed::Annotation(0)]);
         s.apply(Command::Press {
             ev: shift_ev(440.0, 340.0, Hit::Selection),
-            double: false,
+            clicks: Clicks::Single,
         });
         s.apply(Command::Motion(shift_ev(470.0, 370.0, Hit::Selection)));
         assert_eq!(
@@ -3771,14 +3847,14 @@ mod tests {
         let mut s = placed();
         s.apply(Command::Press {
             ev: ev(150.0, 150.0, Hit::Annotation(0)),
-            double: true,
+            clicks: Clicks::Double,
         });
         release(&mut s, 150.0, 150.0, Hit::Nothing);
         assert!(matches!(s.phase(), Phase::Popup(p) if p.index == 0));
         key(&mut s, Action::Escape);
         s.apply(Command::Press {
             ev: ev(325.0, 305.0, Hit::Drawing(1)),
-            double: true,
+            clicks: Clicks::Double,
         });
         release(&mut s, 325.0, 305.0, Hit::TextBox);
         assert!(matches!(s.phase(), Phase::Text(t) if t.index == 1));

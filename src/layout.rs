@@ -1240,7 +1240,7 @@ pub fn tooltip(b: Button, session: &Session) -> &'static str {
 mod tests {
     use crate::layout::*;
     use crate::render::text::tests::fixture_text;
-    use crate::session::{Action, Choice, Command, FieldEdit, Output, PopupButton};
+    use crate::session::{Action, Choice, Clicks, Command, FieldEdit, Output, PopupButton};
     use crate::style::Swatch;
 
     const W: i32 = 1280;
@@ -1292,7 +1292,10 @@ mod tests {
                     .pointer_event(&self.session, &self.text, x, y, false);
                 self.apply(Command::Motion(ev));
                 self.apply(if i == 0 {
-                    Command::Press { ev, double: false }
+                    Command::Press {
+                        ev,
+                        clicks: Clicks::Single,
+                    }
                 } else {
                     Command::Release(ev)
                 });
@@ -1479,7 +1482,10 @@ mod tests {
         let ev = d
             .layout
             .pointer_event(&d.session, &d.text, 95.0, 250.0, false);
-        d.apply(Command::Press { ev, double: false });
+        d.apply(Command::Press {
+            ev,
+            clicks: Clicks::Single,
+        });
         d.motion(700.0, 250.0);
         assert_eq!(
             d.layout.cursor(&d.session, d.session.hover()),
@@ -1696,7 +1702,10 @@ mod tests {
                     text_offset: None,
                     shift: false,
                 };
-                d.apply(Command::Press { ev, double: false });
+                d.apply(Command::Press {
+                    ev,
+                    clicks: Clicks::Single,
+                });
                 d.apply(Command::Release(ev));
                 d.apply(Command::Key(Action::Field(FieldEdit::Insert(words.into()))));
                 d.apply(Command::Key(Action::Enter));
@@ -1774,7 +1783,10 @@ mod tests {
         let ev = d
             .layout
             .pointer_event(&d.session, &d.text, 300.5, 300.5, false);
-        d.apply(Command::Press { ev, double: false });
+        d.apply(Command::Press {
+            ev,
+            clicks: Clicks::Single,
+        });
         d.motion(302.5, 302.5);
         assert!(d.layout.key_bar.is_some(), "within the click slop");
         d.motion(310.5, 300.5);
@@ -1882,7 +1894,10 @@ mod tests {
                 f64::from(px(120)),
                 false,
             );
-            d.apply(Command::Press { ev, double: false });
+            d.apply(Command::Press {
+                ev,
+                clicks: Clicks::Single,
+            });
             d.motion(f64::from(px(560)), f64::from(px(350)));
             let targets: Vec<Target> = d.session.annotations().iter().map(|a| a.target).collect();
             let [Target::Marker(c), Target::Area(area)] = targets[..] else {
@@ -1935,7 +1950,10 @@ mod tests {
                 f64::from(at.1) + 0.5,
                 false,
             );
-            d.apply(Command::Press { ev, double: true });
+            d.apply(Command::Press {
+                ev,
+                clicks: Clicks::Double,
+            });
             d.apply(Command::Release(ev));
             assert!(matches!(d.session.phase(), Phase::Text(_)));
             assert!(d.session.in_group(Placed::Drawing(1)));

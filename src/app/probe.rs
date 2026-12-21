@@ -259,7 +259,7 @@ fn coord(v: f64) -> String {
 mod tests {
     use crate::app::probe::*;
     use crate::render::text::tests::fixture_text;
-    use crate::session::{Command, Output};
+    use crate::session::{Clicks, Command, Output};
 
     fn session() -> Session {
         Session::new(vec![Output {
@@ -279,7 +279,10 @@ mod tests {
             let ev = layout.pointer_event(session, &text, x, y, false);
             session.apply(Command::Motion(ev));
             session.apply(if i == 0 {
-                Command::Press { ev, double: false }
+                Command::Press {
+                    ev,
+                    clicks: Clicks::Single,
+                }
             } else {
                 Command::Release(ev)
             });

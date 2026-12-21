@@ -1078,6 +1078,41 @@ fn text_typed_on_the_image_is_drawn_and_reported() {
 
 #[test]
 #[ignore = "needs labwc, grim and wl-clipboard; run with make test-ui"]
+fn a_quick_triple_click_on_a_text_selects_all_of_it() {
+    let mut rig = Rig::start("triple");
+    let mut app = rig.overlay();
+    let selected = select(&mut rig, &mut app, (100.0, 100.0), (500.0, 400.0));
+    rig.input.tap(key::T);
+    let tool = next(&mut app, &selected, "the text tool", |p| {
+        p.get("tool") == Some("text")
+    });
+    rig.input.click(200.0, 200.0);
+    let typing = next(&mut app, &tool, "typing", |p| p.phase() == Some("text"));
+    rig.input.type_text("one two three");
+    let typed = next(&mut app, &typing, "the text", |p| p.field() == Some(13));
+    rig.input.tap(key::ENTER);
+    let committed = next(&mut app, &typed, "the text committed", |p| {
+        p.phase() == Some("annotating")
+    });
+
+    for _ in 0..3 {
+        rig.input.click(215.0, 212.0);
+    }
+    rig.input.type_text("x");
+    let replaced = next(&mut app, &committed, "all of the text replaced", |p| {
+        p.phase() == Some("text") && p.field() == Some(1)
+    });
+    rig.input.tap(key::ENTER);
+    next(&mut app, &replaced, "the text committed", |p| {
+        p.phase() == Some("annotating")
+    });
+    finish(&mut rig, &mut app);
+
+    assert!(report(&rig).contains("\n- Text \"x\" at 100,100\n"));
+}
+
+#[test]
+#[ignore = "needs labwc, grim and wl-clipboard; run with make test-ui"]
 fn the_palette_size_and_outline_restyle_the_selected_line() {
     let mut rig = Rig::start("style");
     let mut app = rig.overlay();

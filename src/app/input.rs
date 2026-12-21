@@ -17,11 +17,12 @@ use crate::platform::protocol::{
 };
 use crate::platform::wire::{Arg, Message, Reader};
 use crate::platform::xkb::Xkb;
-use crate::session::{Action, Command, Session};
+use crate::session::{Action, Clicks, Command, Session};
 
-/// Two presses this close in time and space are a double click.
-const DOUBLE_CLICK_MS: u32 = 400;
-const DOUBLE_CLICK_SLOP: f64 = 4.0;
+/// Presses this close in time and space to the one before count up from a
+/// single click to a double and a triple.
+const MULTI_CLICK_MS: u32 = 400;
+const MULTI_CLICK_SLOP: f64 = 4.0;
 /// A stalled loop catches up on at most this many repeats at once.
 const MAX_REPEATS_PER_TICK: u32 = 8;
 /// Repeat rate (keys per second) and delay (ms) until repeat_info arrives.
@@ -39,6 +40,7 @@ struct LastPress {
     output: usize,
     x: f64,
     y: f64,
+    clicks: Clicks,
 }
 
 pub struct Input {
@@ -285,25 +287,28 @@ impl State {
             return;
         }
         let (lx, ly) = self.input.position;
-        let double = self.input.last_press.as_ref().is_some_and(|p| {
-            p.output == output
-                && time.wrapping_sub(p.time) <= DOUBLE_CLICK_MS
-                && (p.x - lx).abs() <= DOUBLE_CLICK_SLOP
-                && (p.y - ly).abs() <= DOUBLE_CLICK_SLOP
-        });
-        // A third press starts over rather than chaining doubles.
-        self.input.last_press = if double {
-            None
-        } else {
-            Some(LastPress {
-                time,
-                output,
-                x: lx,
-                y: ly,
+        // Each press is measured against the one before it, so a slow
+        // or wandering run starts over at a single click.
+        let clicks = self
+            .input
+            .last_press
+            .as_ref()
+            .filter(|p| {
+                p.output == output
+                    && time.wrapping_sub(p.time) <= MULTI_CLICK_MS
+                    && (p.x - lx).abs() <= MULTI_CLICK_SLOP
+                    && (p.y - ly).abs() <= MULTI_CLICK_SLOP
             })
-        };
+            .map_or(Clicks::Single, |p| p.clicks.next());
+        self.input.last_press = Some(LastPress {
+            time,
+            output,
+            x: lx,
+            y: ly,
+            clicks,
+        });
         self.blink_reset();
-        self.command(Command::Press { ev, double });
+        self.command(Command::Press { ev, clicks });
     }
 
     fn on_keyboard(&mut self, opcode: u16, r: &mut Reader) -> Result<()> {

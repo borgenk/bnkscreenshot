@@ -20,7 +20,7 @@ use crate::render::canvas::Canvas;
 use crate::render::text::Text;
 use crate::render::text::tests::fixture_text;
 use crate::scene::{Item, Scene};
-use crate::session::{Action, Command, FieldEdit, Output, Session};
+use crate::session::{Action, Clicks, Command, FieldEdit, Output, Session};
 use crate::style::{Swatch, Tool};
 
 pub const WIDTH: i32 = 900;
@@ -109,7 +109,10 @@ impl Fixture {
                 .pointer_event(&self.session, &self.text, x, y, false);
             self.apply(Command::Motion(ev));
             self.apply(if i == 0 {
-                Command::Press { ev, double: false }
+                Command::Press {
+                    ev,
+                    clicks: Clicks::Single,
+                }
             } else {
                 Command::Release(ev)
             });

@@ -854,7 +854,7 @@ mod tests {
     use crate::render::text::Text;
     use crate::render::text::tests::fixture_text;
     use crate::scene::*;
-    use crate::session::{Command, Output, PointerEvent};
+    use crate::session::{Clicks, Command, Output, PointerEvent};
 
     fn setup() -> (Session, Layout, Text) {
         let out = Output {
@@ -877,7 +877,10 @@ mod tests {
                 shift: false,
             };
             session.apply(match kind {
-                0 => Command::Press { ev, double: false },
+                0 => Command::Press {
+                    ev,
+                    clicks: Clicks::Single,
+                },
                 1 => Command::Motion(ev),
                 _ => Command::Release(ev),
             });

@@ -4,8 +4,15 @@
 //! ```text
 //!  Done: create_data_source -> offer each type -> set_selection (overlay focused)
 //!  send(mime, fd) -> serving thread: blocking write_all, close, probe line
+//!  send for the report before the save answered -> parked
+//!  the report -> every parked send gets a serving thread
 //!  cancelled -> no new serves; wait for running ones (5 s) -> exit 0
 //! ```
+//!
+//! The report names the saved file, so its text types are offered at once
+//! and get their bytes only when the save answers. A send that comes first
+//! keeps its fd until then; a compositor that reads every type as soon as the
+//! selection is set does exactly that.
 //!
 //! Every send takes its fd from the connection, even after cancelled or for
 //! an unknown type, so later fd-carrying events get their own fds. The source
@@ -23,13 +30,17 @@ use crate::platform::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
 };
 use crate::platform::wire::{Arg, Message, Reader};
+use crate::session::Finish;
 
 const MIME_TEXT_UTF8: &str = "text/plain;charset=utf-8";
 const MIME_TEXT: &str = "text/plain";
 const MIME_UTF8_STRING: &str = "UTF8_STRING";
 const MIME_PNG: &str = "image/png";
+/// The types the report is offered as, in offer order.
+const REPORT_TYPES: [&str; 3] = [MIME_TEXT_UTF8, MIME_TEXT, MIME_UTF8_STRING];
 
-/// At most this many sends are served at once; more are closed unanswered.
+/// At most this many sends are served at once, and at most this many wait for
+/// the report; more are closed unanswered.
 const MAX_SERVES: usize = 16;
 /// How long the exit waits for running serves.
 pub const SERVE_GRACE: Duration = Duration::from_secs(5);
@@ -48,7 +59,16 @@ struct Offer {
 
 struct Source {
     id: u32,
-    offers: Vec<(&'static str, Arc<[u8]>)>,
+    /// Each offered type with its bytes, which the report's types get once
+    /// the save has answered.
+    offers: Vec<(&'static str, Option<Arc<[u8]>>)>,
+}
+
+/// A send to answer now: the bytes for its type and the fd to write them to.
+struct Serve {
+    mime: &'static str,
+    bytes: Arc<[u8]>,
+    fd: OwnedFd,
 }
 
 /// How many serving threads run, and a way to wait for none.
@@ -64,6 +84,8 @@ pub struct Clipboard {
     offers: Vec<Offer>,
     selection: Option<Offer>,
     source: Option<Source>,
+    /// Sends for a type whose bytes are not there yet.
+    parked: Vec<(&'static str, OwnedFd)>,
     cancelled: bool,
     serves: Arc<Serves>,
     paste: Option<Receiver<String>>,
@@ -76,6 +98,7 @@ impl Clipboard {
             offers: Vec::new(),
             selection: None,
             source: None,
+            parked: Vec::new(),
             cancelled: false,
             serves: Arc::default(),
             paste: None,
@@ -111,6 +134,72 @@ impl Clipboard {
         self.paste = None;
         Some(text)
     }
+
+    /// Record source id as offering what finish copies: the report's types,
+    /// still without bytes, then the PNG when there is one. Returns the types
+    /// in offer order.
+    fn new_source(&mut self, id: u32, finish: Finish, png: Option<Arc<[u8]>>) -> Vec<&'static str> {
+        let mut offers = Vec::with_capacity(REPORT_TYPES.len() + 1);
+        if finish == Finish::Report {
+            offers.extend(REPORT_TYPES.map(|mime| (mime, None)));
+        }
+        if let Some(png) = png {
+            offers.push((MIME_PNG, Some(png)));
+        }
+        let mimes = offers.iter().map(|(mime, _)| *mime).collect();
+        self.source = Some(Source { id, offers });
+        mimes
+    }
+
+    /// What to do with a send: serve it now, park it until its bytes come,
+    /// or close it unanswered (by dropping fd) when it is for no offered
+    /// type, comes after cancelled, or would park more than MAX_SERVES.
+    fn accept(&mut self, mime: &str, fd: OwnedFd) -> Option<Serve> {
+        if self.cancelled {
+            return None;
+        }
+        let (mime, bytes) = self
+            .source
+            .as_ref()?
+            .offers
+            .iter()
+            .find(|(offered, _)| *offered == mime)?;
+        match bytes {
+            Some(bytes) => Some(Serve {
+                mime,
+                bytes: bytes.clone(),
+                fd,
+            }),
+            None => {
+                if self.parked.len() < MAX_SERVES {
+                    self.parked.push((mime, fd));
+                }
+                None
+            }
+        }
+    }
+
+    /// Give the report's types their bytes, and return every parked send,
+    /// those that came before cancelled included. Only the report's types are
+    /// ever offered without bytes, so the report answers every parked send.
+    fn give_report(&mut self, report: &str) -> Vec<Serve> {
+        let text: Arc<[u8]> = Arc::from(report.as_bytes());
+        if let Some(source) = &mut self.source {
+            for (mime, bytes) in &mut source.offers {
+                if REPORT_TYPES.contains(mime) {
+                    *bytes = Some(text.clone());
+                }
+            }
+        }
+        self.parked
+            .drain(..)
+            .map(|(mime, fd)| Serve {
+                mime,
+                bytes: text.clone(),
+                fd,
+            })
+            .collect()
+    }
 }
 
 impl State {
@@ -133,11 +222,11 @@ impl State {
         self.clipboard.device = Some(id);
     }
 
-    /// Put the report, as every text type, and the PNG on the clipboard,
-    /// offering only what is given. The overlay must still hold keyboard
-    /// focus, or the compositor drops the request. The finish calls this once,
-    /// so a run has one source.
-    pub(crate) fn set_clipboard(&mut self, report: Option<&str>, png: Option<Vec<u8>>) {
+    /// Put what finish copies on the clipboard: for the report, its text
+    /// types, whose bytes come with provide_report, and the PNG when given.
+    /// The overlay must still hold keyboard focus, or the compositor drops
+    /// the request. The finish calls this once, so a run has one source.
+    pub(crate) fn set_clipboard(&mut self, finish: Finish, png: Option<Arc<[u8]>>) {
         let (Some(manager), Some(device)) =
             (self.globals.data_device_manager, self.clipboard.device)
         else {
@@ -149,17 +238,7 @@ impl State {
             wl_data_device_manager::CREATE_DATA_SOURCE,
             &[Arg::NewId(id)],
         );
-        let mut offers = Vec::with_capacity(4);
-        if let Some(report) = report {
-            let text: Arc<[u8]> = Arc::from(report.as_bytes());
-            offers.push((MIME_TEXT_UTF8, text.clone()));
-            offers.push((MIME_TEXT, text.clone()));
-            offers.push((MIME_UTF8_STRING, text));
-        }
-        if let Some(png) = png {
-            offers.push((MIME_PNG, Arc::from(png)));
-        }
-        for (mime, _) in &offers {
+        for mime in self.clipboard.new_source(id, finish, png) {
             self.conn
                 .request(id, wl_data_source::OFFER, &[Arg::Str(mime)]);
         }
@@ -168,7 +247,14 @@ impl State {
             wl_data_device::SET_SELECTION,
             &[Arg::Object(id), Arg::Uint(self.input.serial)],
         );
-        self.clipboard.source = Some(Source { id, offers });
+    }
+
+    /// Serve the report to the sends that waited for it, and to every send
+    /// for a text type from here on.
+    pub(crate) fn provide_report(&mut self, report: &str) {
+        for serve in self.clipboard.give_report(report) {
+            self.start_serve(serve);
+        }
     }
 
     /// Ask the current selection for its text. The reader thread sends the
@@ -272,24 +358,21 @@ impl State {
         Ok(true)
     }
 
-    /// Answer a send on its own thread. Unknown types, sends after cancelled
-    /// and sends past MAX_SERVES get their fd closed unanswered.
+    /// Answer a send on its own thread, or park it until the report is
+    /// there. Unknown types, sends after cancelled and sends past MAX_SERVES
+    /// get their fd closed unanswered.
     fn answer_send(&mut self, mime: &str, fd: Option<OwnedFd>) {
         let Some(fd) = fd else {
             return;
         };
-        if self.clipboard.cancelled {
-            return;
+        if let Some(serve) = self.clipboard.accept(mime, fd) {
+            self.start_serve(serve);
         }
-        let Some(bytes) = self
-            .clipboard
-            .source
-            .as_ref()
-            .and_then(|s| s.offers.iter().find(|(m, _)| *m == mime))
-            .map(|(_, b)| b.clone())
-        else {
-            return;
-        };
+    }
+
+    /// Write serve's bytes on a serving thread, unless MAX_SERVES are
+    /// already running, which closes its fd unanswered.
+    fn start_serve(&mut self, Serve { mime, bytes, fd }: Serve) {
         let serves = self.clipboard.serves.clone();
         {
             let Ok(mut running) = serves.running.lock() else {
@@ -301,7 +384,6 @@ impl State {
             *running += 1;
         }
         let probe = self.probe.enabled();
-        let mime = mime.to_string();
         let worker = serves.clone();
         let spawned = std::thread::Builder::new()
             .name("clipboard-serve".into())
@@ -311,7 +393,7 @@ impl State {
                 let written = ffi::write_all(fd.as_fd(), &bytes).is_ok();
                 drop(fd);
                 if written {
-                    crate::app::probe::served(probe, &mime, bytes.len());
+                    crate::app::probe::served(probe, mime, bytes.len());
                 }
                 finish_serve(&worker);
             });
@@ -359,4 +441,98 @@ fn read_paste(read: OwnedFd, tx: Sender<String>, events: OwnedFd) {
     }
     let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
     ffi::event_signal(events.as_fd());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{PipeReader, Read};
+    use std::os::fd::OwnedFd;
+    use std::sync::Arc;
+
+    use crate::app::clipboard::*;
+    use crate::session::Finish;
+
+    /// A send's fd, and the reader's end, which sees end of file once every
+    /// copy of the fd is closed.
+    fn send() -> (OwnedFd, PipeReader) {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        (writer.into(), reader)
+    }
+
+    fn closed_unanswered(mut reader: PipeReader) -> bool {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).expect("read") == 0
+    }
+
+    fn png() -> Arc<[u8]> {
+        Arc::from(&b"png"[..])
+    }
+
+    #[test]
+    fn each_finish_offers_its_types_in_order() {
+        let mut cb = Clipboard::new();
+        assert_eq!(
+            cb.new_source(1, Finish::Report, Some(png())),
+            [MIME_TEXT_UTF8, MIME_TEXT, MIME_UTF8_STRING, MIME_PNG]
+        );
+        assert_eq!(
+            cb.new_source(2, Finish::Report, None),
+            [MIME_TEXT_UTF8, MIME_TEXT, MIME_UTF8_STRING],
+            "a PNG that did not encode is not offered"
+        );
+        assert_eq!(cb.new_source(3, Finish::Image, Some(png())), [MIME_PNG]);
+    }
+
+    #[test]
+    fn a_text_send_waits_for_the_report_and_the_png_goes_at_once() {
+        let mut cb = Clipboard::new();
+        cb.new_source(1, Finish::Report, Some(png()));
+        let (fd, _waiting) = send();
+        assert!(cb.accept(MIME_TEXT, fd).is_none(), "parked");
+        let (fd, _png) = send();
+        let now = cb.accept(MIME_PNG, fd).expect("the PNG is served at once");
+        assert_eq!((now.mime, &*now.bytes), (MIME_PNG, &b"png"[..]));
+
+        let answered = cb.give_report("Screenshot: /home/user/a.png\n");
+        let answered: Vec<_> = answered.iter().map(|s| (s.mime, &*s.bytes)).collect();
+        assert_eq!(
+            answered,
+            [(MIME_TEXT, &b"Screenshot: /home/user/a.png\n"[..])]
+        );
+        let (fd, _later) = send();
+        let later = cb.accept(MIME_UTF8_STRING, fd).expect("served at once now");
+        assert_eq!(&*later.bytes, b"Screenshot: /home/user/a.png\n");
+    }
+
+    #[test]
+    fn a_send_parked_before_cancelled_still_gets_the_report() {
+        let mut cb = Clipboard::new();
+        cb.new_source(1, Finish::Report, Some(png()));
+        let (fd, _parked) = send();
+        assert!(cb.accept(MIME_TEXT_UTF8, fd).is_none());
+        cb.cancelled = true;
+        let (fd, after) = send();
+        assert!(cb.accept(MIME_TEXT_UTF8, fd).is_none());
+        assert!(closed_unanswered(after), "a send after cancelled is closed");
+        assert_eq!(cb.give_report("report").len(), 1);
+    }
+
+    #[test]
+    fn sends_past_the_parking_limit_and_for_unknown_types_are_closed() {
+        let mut cb = Clipboard::new();
+        cb.new_source(1, Finish::Report, Some(png()));
+        let mut readers = Vec::new();
+        for _ in 0..MAX_SERVES {
+            let (fd, reader) = send();
+            assert!(cb.accept(MIME_TEXT, fd).is_none());
+            readers.push(reader);
+        }
+        let (fd, over) = send();
+        assert!(cb.accept(MIME_TEXT, fd).is_none());
+        assert!(closed_unanswered(over), "past the limit");
+        let (fd, unknown) = send();
+        assert!(cb.accept("text/html", fd).is_none());
+        assert!(closed_unanswered(unknown), "a type never offered");
+        assert_eq!(cb.give_report("report").len(), MAX_SERVES);
+    }
 }

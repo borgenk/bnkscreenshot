@@ -200,6 +200,22 @@ impl Rig {
         Image::decode(&fs::read(&path).expect("read the screenshot"))
     }
 
+    /// Take screenshots until one satisfies done, and return it. Each is kept
+    /// in the rig's directory, named after tag.
+    pub fn wait_for_screen(&mut self, tag: &str, done: impl Fn(&Image) -> bool) -> Image {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let shot = self.screenshot(tag);
+            if done(&shot) {
+                return shot;
+            }
+            if Instant::now() >= deadline {
+                self.fail(&format!("timed out waiting for the screen to show {tag}"));
+            }
+            std::thread::sleep(POLL * 10);
+        }
+    }
+
     /// What the clipboard holds as mime, read with wl-paste.
     pub fn paste(&self, mime: &str) -> Vec<u8> {
         let mut paste = session_command("wl-paste", &self.dir);
@@ -251,6 +267,29 @@ impl Rig {
     pub fn set_output_scale(&mut self, scale: f64) {
         self.input.set_output_scale(scale);
         self.backdrop.fit(&self.input.outputs());
+    }
+
+    /// Swap the app's user-dirs.dirs for a FIFO. Opening a FIFO to read
+    /// waits for a writer, so the app's read of it hangs the way a read from
+    /// storage that stopped answering does, until release_user_dirs.
+    pub fn stall_user_dirs(&self) {
+        let path = self.dir.join("home/.config/user-dirs.dirs");
+        fs::remove_file(&path).expect("remove user-dirs.dirs");
+        let mut mkfifo = Command::new("mkfifo");
+        mkfifo.arg(&path);
+        self.run("mkfifo", mkfifo, &[]);
+    }
+
+    /// Write the usual user-dirs.dirs text into the stalled FIFO. The open
+    /// waits for the app's reader, so it runs on a thread of its own; a test
+    /// whose app never reads fails on its own deadline.
+    pub fn release_user_dirs(&self) {
+        let path = self.dir.join("home/.config/user-dirs.dirs");
+        std::thread::spawn(move || {
+            if let Ok(mut fifo) = OpenOptions::new().write(true).open(&path) {
+                let _ = fifo.write_all(USER_DIRS.as_bytes());
+            }
+        });
     }
 
     /// The pictures directory the app saves into.

@@ -7,14 +7,16 @@
 //!    -> every capture ready and every surface configured, within 2 s
 //!    -> fonts, session, layouts, first frame on every output
 //!    -> interactive loop -> Cancel (exit 1) or Done
-//!  Done: export, PNG, then for the report also save and report;
-//!        set_selection, tear the overlay down, release the claim
-//!        -> serve until cancelled -> wait for serves -> 0
+//!  Done: export, PNG, set_selection, tear the overlay down, release the
+//!        claim; for the report, start the save on its own thread
+//!        -> serve until cancelled; once the save answers, the report
+//!        -> wait for the save, then for serves -> 0
 //! ```
 //!
 //! One thread runs the loop on poll(2) over the Wayland socket, the
 //! single-instance listener and an eventfd the worker threads signal. Key
-//! repeat and the caret blink are deadlines that set the poll timeout.
+//! repeat and the caret blink are deadlines that set the poll timeout. The
+//! loop never touches the user's files: the save runs on its own thread.
 
 mod capture;
 mod clipboard;
@@ -28,6 +30,7 @@ mod window_list;
 
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::app::capture::{Capture, State as CaptureState};
@@ -49,8 +52,8 @@ use crate::platform::wire::Message;
 use crate::render::png;
 use crate::render::text::Text;
 use crate::report::{self, Saved};
-use crate::save;
-use crate::session::{self, Command, Finish, Outcome, Session};
+use crate::save::Saving;
+use crate::session::{self, Command, Finish, Outcome, Selection, Session};
 use crate::theme;
 use crate::windows::{self, WindowInfo};
 
@@ -105,6 +108,15 @@ impl Blink {
     }
 }
 
+/// The report finish between the copy and its save's answer: what the
+/// report needs besides the saved path.
+struct PendingReport {
+    saving: Saving,
+    selection: Selection,
+    output_name: String,
+    size: (u32, u32),
+}
+
 pub(crate) struct State {
     conn: Connection,
     ids: Ids,
@@ -118,8 +130,10 @@ pub(crate) struct State {
     clipboard: Clipboard,
     instance: Option<Instance>,
     probe: Probe,
-    /// Worker threads (the paste reader) signal this to wake the loop.
+    /// Worker threads (the paste reader, the save) signal this to wake the
+    /// loop.
     events: OwnedFd,
+    report: Option<PendingReport>,
     blink: Blink,
     outcome: Option<Outcome>,
     /// The compositor hung up.
@@ -156,6 +170,7 @@ pub fn run() -> Result<Exit> {
         instance: Some(instance),
         probe: Probe::from_env(),
         events: ffi::eventfd()?,
+        report: None,
         blink: Blink {
             since: Instant::now(),
         },
@@ -340,8 +355,14 @@ impl State {
         }
     }
 
-    /// Run commands through the session.
+    /// Run commands through the session, until a finish or a cancel decides
+    /// the outcome. Input that arrived behind the deciding key, in the same
+    /// read or while the copy is served, changes nothing: what is copied and
+    /// reported is the session as it stood at the finish.
     fn command(&mut self, cmd: Command) {
+        if self.outcome.is_some() {
+            return;
+        }
         let motion = matches!(cmd, Command::Motion(_));
         let Some(session) = &mut self.session else {
             return;
@@ -552,8 +573,9 @@ impl State {
             .position(|o| o.overlay.as_ref().is_some_and(|v| v.surface() == surface))
     }
 
-    /// Export and put the image on the clipboard, with the report and a
-    /// saved file for Finish::Report, then take the overlay down. The image
+    /// Export and put the image on the clipboard, then take the overlay down.
+    /// For Finish::Report the text types are offered too and the save starts
+    /// on its own thread; the report follows once the save answers. The image
     /// alone has nothing to copy without its PNG, so a failed encode is an
     /// error there; the report still goes out without one.
     fn done(&mut self, finish: Finish) -> Result<()> {
@@ -578,40 +600,77 @@ impl State {
             .ok_or_else(|| Error::msg("the selection's output has no capture"))?;
         let image = export::export(session, layout, text, base, stride)
             .ok_or_else(|| Error::msg("the selection is empty"))?;
-        let encoded = png::encode_rgb(&image.pixels, image.width, image.height);
-        let saved = match finish {
+        let size = (image.width, image.height);
+        let encoded =
+            png::encode_rgb(&image.pixels, image.width, image.height).map(Arc::<[u8]>::from);
+        match finish {
             Finish::Image => {
                 let png =
                     encoded.map_err(|e| Error::msg(format!("cannot encode the image: {e}")))?;
-                self.set_clipboard(None, Some(png));
-                None
+                self.set_clipboard(finish, Some(png));
+                self.teardown();
+                self.probe.done(finish, None, size.0, size.1);
+                flush(&mut self.conn, &mut self.probe)
             }
             Finish::Report => {
-                let saved = match &encoded {
-                    Ok(bytes) => save_file(bytes),
-                    Err(e) => Err(e.to_string()),
+                self.set_clipboard(finish, encoded.as_ref().ok().cloned());
+                self.teardown();
+                // The save starts once the copy is on its way, so a failed
+                // connection ends the run before any file is begun.
+                flush(&mut self.conn, &mut self.probe)?;
+                let saving = match encoded {
+                    Ok(png) => Saving::start(png, self.events.as_fd()),
+                    Err(e) => Saving::failed(e.to_string()),
                 };
-                let report = report::report(
-                    &match &saved {
-                        Ok(path) => Saved::Path(path),
-                        Err(e) => Saved::Failed(e),
-                    },
-                    &selection,
-                    &name,
-                    session.annotations(),
-                    session.drawings(),
-                );
-                if let Err(e) = &saved {
-                    crate::warn(format_args!("the screenshot was not saved: {e}"));
-                }
-                self.set_clipboard(Some(&report), encoded.ok());
-                saved.ok()
+                self.report = Some(PendingReport {
+                    saving,
+                    selection,
+                    output_name: name,
+                    size,
+                });
+                Ok(())
             }
+        }
+    }
+
+    /// Finish the report once its save has answered.
+    fn take_save(&mut self) {
+        let Some(saved) = self.report.as_ref().and_then(|r| r.saving.take()) else {
+            return;
         };
-        self.teardown();
+        if let Some(pending) = self.report.take() {
+            self.finish_report(pending, saved);
+        }
+    }
+
+    /// Build the report around the save's answer, serve it to the sends
+    /// waiting for it, and print the done line.
+    fn finish_report(
+        &mut self,
+        pending: PendingReport,
+        saved: std::result::Result<PathBuf, String>,
+    ) {
+        if let Err(e) = &saved {
+            crate::warn(format_args!("the screenshot was not saved: {e}"));
+        }
+        let (annotations, drawings) = self
+            .session
+            .as_ref()
+            .map_or((&[][..], &[][..]), |s| (s.annotations(), s.drawings()));
+        let report = report::report(
+            &match &saved {
+                Ok(path) => Saved::Path(path),
+                Err(e) => Saved::Failed(e),
+            },
+            &pending.selection,
+            &pending.output_name,
+            annotations,
+            drawings,
+        );
+        self.provide_report(&report);
+        let (width, height) = pending.size;
         self.probe
-            .done(finish, saved.as_deref(), image.width, image.height);
-        flush(&mut self.conn, &mut self.probe)
+            .done(Finish::Report, saved.ok().as_deref(), width, height);
     }
 
     /// Destroy every overlay surface and free the frozen captures, then
@@ -633,11 +692,23 @@ impl State {
     }
 
     /// Serve the clipboard until another client takes it or the compositor
-    /// goes away, then let running serves finish. The process never exits
-    /// with a send unanswered while a serve can still finish.
+    /// goes away, then let the save and running serves finish. The process
+    /// never exits with a send unanswered while a serve can still finish,
+    /// nor while the file is being written.
     fn serve(&mut self) -> Result<()> {
         let served = self.serve_until_replaced();
-        // Also after an error: a reader mid-write still gets its bytes.
+        // Also after an error: the save completes, the sends parked for the
+        // report get it, and a reader mid-write still gets its bytes. The
+        // overlay is gone, so this wait shows nothing on screen.
+        if let Some(pending) = self.report.take() {
+            let saved = pending.saving.wait();
+            self.finish_report(pending, saved);
+        }
+        // The done line is held until a flush, and the last pass may have
+        // queued it just before cancelled ended the loop.
+        if !self.closed {
+            let _ = flush(&mut self.conn, &mut self.probe);
+        }
         self.clipboard.wait_for_serves(SERVE_GRACE);
         served
     }
@@ -645,6 +716,7 @@ impl State {
     fn serve_until_replaced(&mut self) -> Result<()> {
         while !self.clipboard.cancelled() && !self.closed {
             self.dispatch()?;
+            self.take_save();
             if self.clipboard.cancelled() || self.closed {
                 break;
             }
@@ -652,19 +724,6 @@ impl State {
         }
         Ok(())
     }
-}
-
-/// Encode-time save: the pictures dir from the environment, the local time
-/// for the name.
-fn save_file(png: &[u8]) -> std::result::Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME is not set".to_string())?;
-    let config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let dir = save::pictures_dir(&home, config_home.as_deref()).join("bnkscreenshot");
-    let t = ffi::local_now().map_err(|e| e.to_string())?;
-    let stamp = save::stamp(t.year, t.month, t.day, t.hour, t.minute, t.second);
-    save::save_png(&dir, &stamp, png).map_err(|e| e.to_string())
 }
 
 /// Write what is queued for the compositor. Once all of it is out, the probe
@@ -702,6 +761,7 @@ mod tests {
             instance: None,
             probe: Probe::from_env(),
             events: ffi::eventfd().expect("eventfd"),
+            report: None,
             blink: Blink {
                 since: Instant::now(),
             },

@@ -336,6 +336,86 @@ fn the_clipboard_is_served_until_another_client_copies() {
 
 #[test]
 #[ignore = "needs labwc, grim and wl-clipboard; run with make test-ui"]
+fn the_overlay_closes_and_the_image_pastes_while_the_save_is_stuck() {
+    let mut rig = Rig::start("stuck");
+    rig.stall_user_dirs();
+    let mut app = rig.overlay();
+    select(&mut rig, &mut app, (100.0, 100.0), (500.0, 400.0));
+    rig.input.tap(key::ENTER);
+
+    rig.wait_for_screen("backdrop", |shot| {
+        shot.first_difference(0, |x, y| pattern(x, y, W, H))
+            .is_none()
+    });
+    let png = rig.paste("image/png");
+    assert_eq!(crop_difference(&Image::decode(&png), 100, 100), None);
+
+    rig.release_user_dirs();
+    let done = app.wait("done", |p| p.kind == Kind::Done);
+    let path = done.path().expect("the image was saved");
+    assert_eq!(
+        path.parent(),
+        Some(rig.pics().join("bnkscreenshot").as_path())
+    );
+    assert!(
+        report(&rig).starts_with(&format!("Screenshot: {}\n", path.display())),
+        "the report names the saved file"
+    );
+    assert_eq!(std::fs::read(&path).expect("read the saved file"), png);
+}
+
+#[test]
+#[ignore = "needs labwc, grim and wl-clipboard; run with make test-ui"]
+fn a_copy_elsewhere_during_a_stuck_save_waits_for_the_file_then_exits() {
+    let mut rig = Rig::start("stuckcopy");
+    rig.stall_user_dirs();
+    let mut app = rig.overlay();
+    select(&mut rig, &mut app, (100.0, 100.0), (500.0, 400.0));
+    rig.input.tap(key::ENTER);
+    rig.wait_for_screen("backdrop", |shot| {
+        shot.first_difference(0, |x, y| pattern(x, y, W, H))
+            .is_none()
+    });
+    rig.copy_text("next");
+    assert_eq!(rig.paste("text/plain"), b"next");
+    assert!(app.running(), "the save still runs");
+
+    rig.release_user_dirs();
+    let done = app.wait("done", |p| p.kind == Kind::Done);
+    assert_eq!(app.wait_exit(), 0);
+    let path = done.path().expect("the image was saved");
+    let image = Image::decode(&std::fs::read(&path).expect("read the saved file"));
+    assert_eq!(crop_difference(&image, 100, 100), None);
+}
+
+#[test]
+#[ignore = "needs labwc, grim and wl-clipboard; run with make test-ui"]
+fn keys_after_enter_leave_the_report_as_the_image_shows_it() {
+    let mut rig = Rig::start("lastkeys");
+    rig.stall_user_dirs();
+    let mut app = rig.overlay();
+    let selected = select(&mut rig, &mut app, (100.0, 100.0), (500.0, 400.0));
+    add_marker(&mut rig, &mut app, &selected, (200.0, 200.0), "keep");
+    // R starts the selection over while annotating; here it comes after the
+    // finish, before the overlay is gone.
+    rig.input.tap(key::ENTER);
+    rig.input.tap(key::R);
+    rig.wait_for_screen("backdrop", |shot| {
+        shot.first_difference(0, |x, y| pattern(x, y, W, H))
+            .is_none()
+    });
+
+    rig.release_user_dirs();
+    app.wait("done", |p| p.kind == Kind::Done);
+    let report = report(&rig);
+    assert!(
+        report.contains("\n1. keep\n   Marker at 100,100\n"),
+        "{report}"
+    );
+}
+
+#[test]
+#[ignore = "needs labwc, grim and wl-clipboard; run with make test-ui"]
 fn every_offered_type_is_served() {
     let mut rig = Rig::start("types");
     let mut app = rig.overlay();

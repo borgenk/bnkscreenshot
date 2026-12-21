@@ -45,6 +45,10 @@ impl Instance {
 }
 
 impl Drop for Instance {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the runtime directory is local, so removing a name there cannot stall"
+    )]
     fn drop(&mut self) {
         if self.listener.take().is_some() {
             let _ = fs::remove_file(&self.socket);
@@ -77,6 +81,10 @@ pub fn claim_in(dir: &Path) -> Result<Claim> {
 }
 
 /// The lock at path, or None when another process holds it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the claim is taken before the first frame, in the runtime directory, which is local"
+)]
 fn try_acquire_lock(path: &Path) -> Result<Option<File>> {
     // std opens with O_CLOEXEC, so no child inherits the lock.
     let file = OpenOptions::new()
@@ -98,6 +106,10 @@ fn try_acquire_lock(path: &Path) -> Result<Option<File>> {
 /// Listen at path. Only the lock holder gets here, so a socket file already
 /// there was left by a process that exited, and is removed to free the name.
 /// The listener never accepts: the overlay cancels on the first connection.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the claim is taken before the first frame, in the runtime directory, which is local"
+)]
 fn listen(path: &Path) -> Result<UnixListener> {
     match fs::remove_file(path) {
         Ok(()) => {}

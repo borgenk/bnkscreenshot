@@ -111,6 +111,10 @@ impl Clipboard {
     }
 
     /// Wait up to grace for every serving thread to finish.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "only the exit waits, once the overlay is gone"
+    )]
     pub fn wait_for_serves(&self, grace: Duration) {
         let deadline = Instant::now() + grace;
         let Ok(mut running) = self.serves.running.lock() else {
@@ -390,6 +394,7 @@ impl State {
             .spawn(move || {
                 // Rust ignores SIGPIPE, so a reader that hung up is an EPIPE
                 // error here, and the write stops.
+                #[allow(clippy::disallowed_methods, reason = "runs on the serving thread")]
                 let written = ffi::write_all(fd.as_fd(), &bytes).is_ok();
                 drop(fd);
                 if written {

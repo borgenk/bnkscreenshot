@@ -84,6 +84,10 @@ impl Saving {
 
     /// Wait for the answer. Only the exit waits, once the overlay is gone,
     /// so a file being written is never cut short.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "only the exit waits, once the overlay is gone"
+    )]
     pub fn wait(&self) -> std::result::Result<PathBuf, String> {
         self.answer.recv().unwrap_or_else(|_| Err(STOPPED.into()))
     }
@@ -106,6 +110,7 @@ fn save_screenshot(
 }
 
 /// The pictures directory from the environment's home and config home.
+#[allow(clippy::disallowed_methods, reason = "runs on the save thread")]
 fn pictures_dir(home: &Path, config_home: Option<&Path>) -> PathBuf {
     let config = config_home.map_or_else(|| home.join(".config"), Path::to_path_buf);
     fs::read_to_string(config.join("user-dirs.dirs"))
@@ -154,6 +159,7 @@ fn stamp(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -
 /// taken one, so two saves in the same second never take one name. Where the
 /// filesystem has no hard links, a rename to the first name that looks free
 /// does instead.
+#[allow(clippy::disallowed_methods, reason = "runs on the save thread")]
 fn save_png(dir: &Path, stamp: &str, png: &[u8]) -> Result<PathBuf> {
     fs::create_dir_all(dir)
         .map_err(|e| Error::msg(format!("cannot create {}: {e}", dir.display())))?;
@@ -176,6 +182,7 @@ fn save_png(dir: &Path, stamp: &str, png: &[u8]) -> Result<PathBuf> {
 
 /// A new dot-prefixed temporary file in dir, named after stamp and this
 /// process, and numbered past any that exist.
+#[allow(clippy::disallowed_methods, reason = "runs on the save thread")]
 fn create_temporary(dir: &Path, stamp: &str) -> std::io::Result<(PathBuf, fs::File)> {
     let pid = std::process::id();
     for n in 0u32.. {
@@ -191,6 +198,7 @@ fn create_temporary(dir: &Path, stamp: &str) -> std::io::Result<(PathBuf, fs::Fi
 
 /// Give the written file tmp the first free name of stamp.png, stamp_2.png
 /// and so on, and remove the temporary name.
+#[allow(clippy::disallowed_methods, reason = "runs on the save thread")]
 fn claim_name(dir: &Path, stamp: &str, tmp: &Path) -> std::io::Result<PathBuf> {
     for n in 1u32.. {
         let path = numbered(dir, stamp, n);
@@ -221,6 +229,7 @@ fn numbered(dir: &Path, stamp: &str, n: u32) -> PathBuf {
 
 /// The first of dir/stamp.png, dir/stamp_2.png and so on that does not
 /// exist.
+#[allow(clippy::disallowed_methods, reason = "runs on the save thread")]
 fn free_name(dir: &Path, stamp: &str) -> PathBuf {
     let mut n = 1u32;
     loop {

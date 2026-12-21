@@ -8,6 +8,11 @@
 //! the app and the compositor; a failure names it, and cargo clean removes
 //! them.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test drives the app from outside, through files, processes and waits"
+)]
+
 // The rig's Wayland clients speak the wire format through the app's own
 // connection code and draw into its shared-memory buffers. The binary has no
 // library target to import them from, so these files and the ones they name

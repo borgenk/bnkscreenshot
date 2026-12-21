@@ -1,6 +1,14 @@
 //! bnkscreenshot: freeze the screen, select a region, annotate it, and hand
 //! its PNG, or a text report with the PNG, to the clipboard.
 
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests read and write their own files and wait on their own threads"
+    )
+)]
+
 mod app;
 #[cfg(test)]
 mod dev;

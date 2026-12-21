@@ -1,5 +1,10 @@
 //! The binary's command line and its startup errors, run as a real process.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test drives the app from outside, through files, processes and waits"
+)]
+
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;

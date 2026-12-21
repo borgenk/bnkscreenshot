@@ -42,6 +42,10 @@ const GLYPH_LOAD: i32 = FT_LOAD_NO_BITMAP;
 /// What a character the face cannot draw is drawn as.
 const MISSING_GLYPH: char = '?';
 
+/// How many advances a face keeps before it empties its cache: far more
+/// distinct characters than one frame measures.
+const ADVANCE_CAP: usize = 4096;
+
 #[link(name = "freetype")]
 unsafe extern "C" {
     fn FT_Init_FreeType(library: *mut FtLibrary) -> FtError;
@@ -315,7 +319,8 @@ pub struct Face {
     _library: Rc<Library>,
     /// Pen advances by character. The advance is fixed for a face at a fixed
     /// size, and layout measures far more often than it draws, so a repeat
-    /// measure is a map hit.
+    /// measure is a map hit. Emptied at ADVANCE_CAP, since text from outside
+    /// can hold any character.
     advances: RefCell<HashMap<char, f32>>,
 }
 
@@ -445,7 +450,11 @@ impl Face {
         let advance = self
             .with_loaded(ch, GLYPH_LOAD, |slot| slot.advance.x as f32 / 64.0)
             .unwrap_or(0.0);
-        self.advances.borrow_mut().insert(ch, advance);
+        let mut advances = self.advances.borrow_mut();
+        if advances.len() >= ADVANCE_CAP {
+            advances.clear();
+        }
+        advances.insert(ch, advance);
         advance
     }
 
@@ -638,6 +647,18 @@ mod tests {
             }
             assert_eq!(face.advances.borrow().len(), 95, "one cached entry each");
         }
+    }
+
+    #[test]
+    fn the_advance_cache_stops_at_its_cap_and_still_measures_the_same() {
+        let face = open(13);
+        let before = face.advance('A');
+        for ch in ('\u{100}'..).take(ADVANCE_CAP + 100) {
+            face.advance(ch);
+            let cached = face.advances.borrow().len();
+            assert!(cached <= ADVANCE_CAP, "{cached} advances");
+        }
+        assert_eq!(face.advance('A'), before);
     }
 
     #[test]

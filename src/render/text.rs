@@ -4,7 +4,9 @@
 //! Placement is per scalar by advance, with no kerning and no shaping. The pen
 //! position is a float; each glyph's bitmap lands on the whole pixel nearest
 //! the pen. Rasterized glyphs are cached per face and character, so a repeat
-//! draw allocates nothing.
+//! draw allocates nothing. Annotation text is user input and can hold any
+//! character, so each cache is emptied when it reaches GLYPH_CAP and refills
+//! as text is drawn again.
 //!
 //! An outline is each glyph's coverage dilated by a disc of the outline's
 //! width, drawn in the outline color under all of the text's glyphs.
@@ -15,6 +17,10 @@ use std::ops::Range;
 use crate::platform::freetype::{FaceKey, Fonts, Glyph, Metrics};
 use crate::platform::grapheme;
 use crate::render::canvas::{Canvas, blend_over};
+
+/// How many glyphs each cache holds before it is emptied: far more distinct
+/// glyphs than one frame draws, so painting a frame never refills it.
+const GLYPH_CAP: usize = 4096;
 
 /// Fonts and the glyphs rasterized from them.
 pub struct Text {
@@ -185,6 +191,9 @@ impl Text {
     }
 
     fn glyph(&mut self, key: FaceKey, c: char) -> &Glyph {
+        if self.glyphs.len() >= GLYPH_CAP && !self.glyphs.contains_key(&(key, c)) {
+            self.glyphs.clear();
+        }
         let fonts = &self.fonts;
         self.glyphs
             .entry((key, c))
@@ -195,6 +204,9 @@ impl Text {
         let k = (key, c, quarters);
         if !self.outlines.contains_key(&k) {
             let dilated = dilate(self.glyph(key, c), quarters as f32 / 4.0);
+            if self.outlines.len() >= GLYPH_CAP {
+                self.outlines.clear();
+            }
             self.outlines.insert(k, dilated);
         }
         self.outlines.entry(k).or_insert_with(empty_glyph)
@@ -429,5 +441,24 @@ pub mod tests {
         }
         assert_eq!(a, b);
         assert!(a.iter().any(|&p| p != 0xff000000));
+    }
+
+    #[test]
+    fn the_glyph_caches_stop_at_their_cap_and_still_draw_the_same() {
+        let mut t = fixture_text(&[KEY]);
+        let before = t.glyph(KEY, 'A').clone();
+        let outlined = t.outline_glyph(KEY, 'A', 4).clone();
+        for c in ('\u{100}'..).take(GLYPH_CAP + 100) {
+            t.glyph(KEY, c);
+            t.outline_glyph(KEY, c, 4);
+            assert!(t.glyphs.len() <= GLYPH_CAP, "{} glyphs", t.glyphs.len());
+            assert!(
+                t.outlines.len() <= GLYPH_CAP,
+                "{} outlines",
+                t.outlines.len()
+            );
+        }
+        assert_eq!(t.glyph(KEY, 'A'), &before);
+        assert_eq!(t.outline_glyph(KEY, 'A', 4), &outlined);
     }
 }

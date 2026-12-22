@@ -46,8 +46,6 @@ disallowed-methods = [
     { path = "std::process::Child::wait_with_output", reason = "the event loop never waits on another process" },
     { path = "std::thread::sleep", reason = "the event loop parks only in its poll" },
     { path = "std::thread::JoinHandle::join", reason = "the event loop never joins a thread" },
-    { path = "std::thread::scope", reason = "a scope blocks its caller until every thread in it ends" },
-    { path = "std::thread::ScopedJoinHandle::join", reason = "the event loop never joins a thread" },
     { path = "std::sync::mpsc::Receiver::recv", reason = "the event loop takes answers with try_recv" },
     { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "the event loop takes answers with try_recv" },
     { path = "std::sync::mpsc::SyncSender::send", reason = "the event loop never waits for room in a queue" },

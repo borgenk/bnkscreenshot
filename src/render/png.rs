@@ -102,10 +102,6 @@ fn encode_band(
     zlib::deflate_raw_block(&raw, LEVEL, finish)
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the bands only compute, so the caller waits for the slowest band and nothing else"
-)]
 fn encode_parallel(
     px: &[u32],
     w: usize,

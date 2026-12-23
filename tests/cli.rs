@@ -7,26 +7,31 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-/// The binary with no Wayland display and a runtime dir of its own under the
-/// build folder, so nothing can reach a compositor or another instance.
-fn command(args: &[&OsStr]) -> Command {
-    let runtime =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-{}", std::process::id()));
-    std::fs::create_dir_all(&runtime).expect("runtime dir");
+use crate::dev::test_dir::TestDir;
+
+// The binary has no library target to import from.
+#[path = "../src/dev"]
+mod dev {
+    pub mod test_dir;
+}
+
+/// The binary with no Wayland display and the test's own folder as its runtime
+/// dir, so nothing can reach a compositor or another instance.
+fn command(runtime: &TestDir, args: &[&OsStr]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_bnkscreenshot"));
     command
         .args(args)
         .env_remove("WAYLAND_DISPLAY")
-        .env("XDG_RUNTIME_DIR", &runtime);
+        .env("XDG_RUNTIME_DIR", runtime.as_os_str());
     command
 }
 
 fn run(args: &[&str]) -> Output {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    command(&args).output().expect("the binary runs")
+    let runtime = TestDir::new("cli");
+    command(&runtime, &args).output().expect("the binary runs")
 }
 
 /// The write end of a pipe whose read end is already closed, so every write
@@ -78,7 +83,8 @@ fn no_wayland_display_exits_two_with_a_message() {
 
 #[test]
 fn an_argument_that_is_not_utf8_exits_two_with_usage() {
-    let out = command(&[OsStr::from_bytes(b"--\xff")])
+    let runtime = TestDir::new("cli");
+    let out = command(&runtime, &[OsStr::from_bytes(b"--\xff")])
         .output()
         .expect("the binary runs");
     assert_eq!(out.status.code(), Some(2));
@@ -90,17 +96,18 @@ fn an_argument_that_is_not_utf8_exits_two_with_usage() {
 /// exit code into a crash.
 #[test]
 fn printing_into_a_closed_pipe_keeps_the_exit_code() {
-    let help = command(&[OsStr::new("--help")])
+    let runtime = TestDir::new("cli");
+    let help = command(&runtime, &[OsStr::new("--help")])
         .stdout(closed_pipe())
         .status()
         .expect("the binary runs");
     assert_eq!(help.code(), Some(0));
-    let unknown = command(&[OsStr::new("--frobnicate")])
+    let unknown = command(&runtime, &[OsStr::new("--frobnicate")])
         .stderr(closed_pipe())
         .status()
         .expect("the binary runs");
     assert_eq!(unknown.code(), Some(2));
-    let no_display = command(&[])
+    let no_display = command(&runtime, &[])
         .stderr(closed_pipe())
         .status()
         .expect("the binary runs");

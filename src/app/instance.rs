@@ -130,7 +130,7 @@ fn ask_to_close(path: &Path) {
 #[cfg(test)]
 mod tests {
     use crate::app::instance::*;
-    use crate::dev::scratch::scratch_dir;
+    use crate::dev::test_dir::TestDir;
     use crate::platform::ffi::PollSet;
 
     fn asked_to_close(instance: &Instance) -> bool {
@@ -144,7 +144,7 @@ mod tests {
     /// all is an error, so the hotkey never fails silently.
     #[test]
     fn the_lock_tells_another_instance_apart_from_a_failure() {
-        let dir = scratch_dir("lock");
+        let dir = TestDir::new("lock");
         let path = dir.join(LOCK_NAME);
         let first = try_acquire_lock(&path).expect("first");
         assert!(first.is_some());
@@ -160,7 +160,7 @@ mod tests {
     /// earlier process exited and left its socket file behind.
     #[test]
     fn a_second_launch_asks_the_first_to_close() {
-        let dir = scratch_dir("claim");
+        let dir = TestDir::new("claim");
         let stale = UnixListener::bind(dir.join(SOCKET_NAME)).expect("stale socket");
         drop(stale);
         let Ok(Claim::First(open)) = claim_in(&dir) else {
@@ -175,7 +175,7 @@ mod tests {
     /// shows its own overlay.
     #[test]
     fn dropping_the_claim_lets_the_next_launch_take_it() {
-        let dir = scratch_dir("drop");
+        let dir = TestDir::new("drop");
         let Ok(Claim::First(first)) = claim_in(&dir) else {
             panic!("the first claim did not take the lock");
         };

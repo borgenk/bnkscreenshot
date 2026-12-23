@@ -3,10 +3,9 @@
 //! holds, and the probe lines it prints.
 //!
 //! Each test starts its own compositor, so they are ignored by default and run
-//! with make test-ui. They need labwc, grim and wl-clipboard. Each test leaves
-//! a folder under the build folder with every screenshot taken and the logs of
-//! the app and the compositor; a failure names it, and cargo clean removes
-//! them.
+//! with make test-ui. They need labwc, grim and wl-clipboard. Each test has a
+//! temp folder with every screenshot taken and the logs of the app and the
+//! compositor; a failure keeps it and names it.
 
 #![allow(
     clippy::disallowed_methods,
@@ -26,6 +25,11 @@ mod platform {
     pub mod protocol;
     pub mod shm;
     pub mod wire;
+}
+
+#[path = "../src/dev"]
+mod dev {
+    pub mod test_dir;
 }
 
 #[path = "ui/backdrop.rs"]

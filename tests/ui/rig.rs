@@ -13,7 +13,8 @@
 //! from, and two tests never share a compositor.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -21,6 +22,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use crate::backdrop::Backdrop;
+use crate::dev::test_dir::TestDir;
 use crate::input::Input;
 use crate::probe::Probe;
 
@@ -62,7 +64,7 @@ const RC_XML: &str = r#"<?xml version="1.0"?>
 const USER_DIRS: &str = "XDG_PICTURES_DIR=\"$HOME/pics\"\n";
 
 pub struct Rig {
-    dir: PathBuf,
+    dir: RigDir,
     compositor: Compositor,
     pub input: Input,
     pub backdrop: Backdrop,
@@ -86,7 +88,7 @@ impl Rig {
     }
 
     fn launch(name: &str, outputs: Option<u32>) -> Rig {
-        let dir = rig_dir(name);
+        let dir = RigDir::new(name);
         let longest = dir.join("runtime").join(LONGEST_SOCKET_NAME);
         assert!(
             longest.as_os_str().len() <= SOCKET_PATH_MAX,
@@ -169,7 +171,7 @@ impl Rig {
             from: 0,
             stderr_path,
             label,
-            dir: self.dir.clone(),
+            dir: self.dir.to_path_buf(),
         }
     }
 
@@ -358,28 +360,34 @@ impl Drop for Rig {
         // The app's surfaces, wl-copy's background server and the rig's own
         // clients all end with the compositor.
         self.compositor.stop();
+    }
+}
+
+/// The folder of one rig. A test that fails keeps it and says where it is,
+/// since its screenshots and logs explain the failure.
+struct RigDir(TestDir);
+
+impl RigDir {
+    fn new(name: &str) -> RigDir {
+        RigDir(TestDir::new(&format!("ui-{name}")))
+    }
+}
+
+impl Drop for RigDir {
+    fn drop(&mut self) {
         if std::thread::panicking() {
-            eprintln!("the ui rig's files are in {}", self.dir.display());
+            self.0.keep();
+            eprintln!("the ui rig's files are in {}", self.0.display());
         }
     }
 }
 
-/// A new, empty folder for one rig under the build folder. Nothing deletes
-/// it: its screenshots and logs explain a failure, and cargo clean removes
-/// it. The folder is created only if no earlier run left one by that name, so
-/// a rig never starts beside another run's socket or pictures.
-fn rig_dir(name: &str) -> PathBuf {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let pid = std::process::id();
-    for n in 0.. {
-        let dir = root.join(format!("ui-{name}-{pid}-{n}"));
-        match fs::create_dir(&dir) {
-            Ok(()) => return dir,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => panic!("cannot create {}: {e}", dir.display()),
-        }
+impl Deref for RigDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
     }
-    panic!("no free rig folder name for {name}");
 }
 
 /// The labwc process. Dropping it stops it, so a rig that fails while it

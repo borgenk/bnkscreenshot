@@ -249,13 +249,14 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::dev::scratch::scratch_dir;
+    use crate::dev::test_dir::TestDir;
     use crate::platform::ffi::{self, PollSet};
     use crate::save::*;
 
     #[test]
     fn a_save_on_its_thread_answers_with_the_path_and_wakes_the_loop() {
-        let home = scratch_dir("thread").join("home");
+        let tmp = TestDir::new("thread");
+        let home = tmp.join("home");
         let events = ffi::eventfd().expect("eventfd");
         let saving = Saving::start_in(
             Arc::from(&b"png"[..]),
@@ -304,7 +305,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_or_key_falls_back_to_pictures() {
-        let tmp = scratch_dir("fallback");
+        let tmp = TestDir::new("fallback");
         let home = tmp.join("home");
         assert_eq!(pictures_dir(&home, None), home.join("Pictures"));
         let config = tmp.join("config");
@@ -327,7 +328,7 @@ mod tests {
 
     #[test]
     fn a_taken_name_gets_a_numbered_suffix() {
-        let tmp = scratch_dir("collision");
+        let tmp = TestDir::new("collision");
         let dir = tmp.join("bnkscreenshot");
         let a = save_png(&dir, "2026-12-06_03-12-04", b"one").expect("first");
         let b = save_png(&dir, "2026-12-06_03-12-04", b"two").expect("second");
@@ -350,7 +351,8 @@ mod tests {
 
     #[test]
     fn two_saves_at_once_in_the_same_second_keep_their_own_bytes() {
-        let dir = scratch_dir("together").join("bnkscreenshot");
+        let tmp = TestDir::new("together");
+        let dir = tmp.join("bnkscreenshot");
         let stamp = "2026-12-06_03-12-04";
         let start = std::sync::Barrier::new(2);
         let one = vec![1u8; 1 << 20];
@@ -380,7 +382,7 @@ mod tests {
 
     #[test]
     fn the_atomic_write_leaves_no_temporary_file() {
-        let tmp = scratch_dir("atomic");
+        let tmp = TestDir::new("atomic");
         save_png(&tmp, "s", b"png").expect("save");
         let names: Vec<_> = std::fs::read_dir(&tmp)
             .expect("read dir")
@@ -392,7 +394,7 @@ mod tests {
     #[test]
     fn a_read_only_directory_is_an_error() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = scratch_dir("readonly");
+        let tmp = TestDir::new("readonly");
         let dir = tmp.join("locked");
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
